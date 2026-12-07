@@ -60,8 +60,8 @@
 | --- | --- |
 | 에이전트 코드 Git 레포 | `pika-chew/DangUBI_AIOps` |
 | 이미지 레지스트리 경로 (GHCR) | `ghcr.io/pika-chew/dangubi-aiops` |
-| Bedrock 모델 ID (1차) | Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`) |
-| Slack AI 알람 채널 ID | |
+| Bedrock 모델 ID (1차) | Amazon Nova 2 Lite (`global.amazon.nova-2-lite-v1:0`). Claude Haiku 5.5는 현재 계정에서 사용 불가라 나중에 시도 |
+| Slack AI 알람 채널 ID | `C0CQ39GJNJD` (앱 이름: `DangUBI AIOps`). 코드에는 넣지 않고 환경 변수 `SLACK_CHANNEL_ID`로 받는다 |
 | K8s 로그의 Loki 라벨 이름 | (K8s 쪽 Alloy 설정 확인 필요: namespace, pod 등) |
 | Python 버전 | 3.12 |
 
@@ -114,7 +114,7 @@ DangUBI_AIOps/
 | `LOG_MAX_LINES` | 100 | 1차 컨텍스트에 넣을 로그 최대 줄 수 |
 | `DEDUP_WINDOW_MINUTES` | 30 | 같은 알람을 다시 분석하지 않을 시간 |
 | `BEDROCK_MAX_TOKENS` | 1500 | 응답 최대 토큰 |
-| `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변 |
+| `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변. 값이 비어 있으면 요청에 넣지 않는다 (Claude Haiku 5.5는 기본값이 아닌 temperature를 거부하므로, 모델 교체 시 비워 둔다) |
 | `AGENT_MAX_ITERATIONS` | 3 | (2단계) 도구 루프 최대 반복 |
 | `TOOL_MAX_LOOKBACK_MINUTES` | 180 | (2단계) 도구 1회 조회 최대 기간 |
 | `TOOL_MAX_RESULT_LINES` | 200 | (2단계) 도구 결과 최대 줄 수 |
@@ -334,7 +334,7 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 ## 6. 아직 정하지 않은 것 (진행 중 결정)
 
 - 기본 경로에 넣을 중요 알람 목록 (온프렘 알람 규칙 29개, CloudWatch Alarm 13개 중)
-- 최종 사용 모델 (1차는 Claude Haiku 5.5로 진행, 운영하면서 변경 여부 결정)
+- 최종 사용 모델 (1차는 Amazon Nova 2 Lite로 진행. Claude Haiku 5.5는 계정에서 사용 가능해지면 나중에 시도해 비교)
 - 4.1 설정값과 4단계 감지 기준값의 최종값
 - 시스템 프롬프트 최종 문구
 - 5단계 이미지 태그 파일 위치와 에이전트만 배포하는 Ansible 실행 방식
