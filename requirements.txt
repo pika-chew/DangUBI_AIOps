@@ -1,0 +1,7 @@
+# 실행에 필요한 패키지. 버전을 고정해 로컬·CI·이미지에서 같은 결과가 나오게 한다
+fastapi==0.165.2
+uvicorn==0.55.0
+httpx==0.29.0
+boto3==1.44.19
+pydantic-settings==2.16.4
+PyYAML==6.0.4

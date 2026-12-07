@@ -1,0 +1,5 @@
+# 테스트에만 필요한 패키지. 실행 이미지에는 넣지 않는다
+-r requirements.txt
+pytest==9.2.0
+# httpx 요청(Prometheus, Loki, Slack)을 가짜 응답으로 바꿔 인터넷 없이 테스트한다
+respx==0.23.1
