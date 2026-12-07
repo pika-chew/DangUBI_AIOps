@@ -1,0 +1,45 @@
+"""로그를 JSON 한 줄 형식으로 stdout에 남긴다 (지시서 4.5).
+
+컨테이너 stdout → journald → Alloy → Loki로 수집된다. JSON이면 Grafana에서 `| json`으로 필드를 바로 꺼낼 수 있다.
+로그에 시크릿이나 마스킹 전 원문 로그를 넣지 않는다.
+
+사용법:
+    logger.info("alert received", extra={"fields": {"alertname": "HighCPU", "count": 2}})
+"""
+
+import json
+import logging
+import sys
+from datetime import UTC, datetime
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "time": datetime.fromtimestamp(record.created, tz=UTC).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+        }
+        fields = getattr(record, "fields", None)
+        if isinstance(fields, dict):
+            entry.update(fields)
+        if record.exc_info:
+            entry["error"] = self.formatException(record.exc_info)
+        # 한글이 \uXXXX로 바뀌지 않게 ensure_ascii=False
+        return json.dumps(entry, ensure_ascii=False, default=str)
+
+
+def configure_logging(level: str = "INFO") -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(level.upper())
+
+    # uvicorn은 자기 형식의 핸들러를 따로 달기 때문에, 떼어 내고 위 JSON 핸들러로 모은다
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uvicorn_logger = logging.getLogger(name)
+        uvicorn_logger.handlers = []
+        uvicorn_logger.propagate = True
