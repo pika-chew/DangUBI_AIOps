@@ -172,16 +172,10 @@ DangUBI_AIOps/
 ### 4.7 브랜치와 PR
 
 - 기존 레포 규칙을 따른다: `feature/<기능>`, `fix/<내용>`. 브랜치 이름에 단계 번호는 넣지 않는다
-- 흐름: 작업 브랜치 → `develop` (PR) → `main` (PR)
+- 흐름: 작업 브랜치 → `main` (PR, CI 통과 후 머지). `develop` 브랜치는 두지 않는다
+  - 왜: 이미지는 `main` 머지 때만 push하고 배포 환경도 하나뿐이라, `develop`을 거쳐도 추가로 확인되는 것이 없다 (`DangUBI_Collector`와 같은 방식)
 - 단계 번호는 PR 제목에 넣는다. 예: `[1단계] 기본 분석 파이프라인`
 
-| 단계 | 브랜치 |
-| --- | --- |
-| 1단계 | `feature/alert-analysis-pipeline` |
-| 2단계 | `feature/bedrock-tool-loop` |
-| 3단계 | `feature/cloudwatch-alarms` |
-| 4단계 | `feature/anomaly-routing` |
-| 5단계 | `feature/auto-deploy` |
 
 ---
 
