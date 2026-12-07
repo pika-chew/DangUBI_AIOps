@@ -62,7 +62,7 @@
 | 이미지 레지스트리 경로 (GHCR) | `ghcr.io/pika-chew/dangubi-aiops` |
 | Bedrock 모델 ID (1차) | Amazon Nova 2 Lite (`global.amazon.nova-2-lite-v1:0`). Claude Haiku 5.5는 현재 계정에서 사용 불가라 나중에 시도 |
 | Slack AI 알람 채널 ID | `C0CQ39GJNJD` (앱 이름: `DangUBI AIOps`). 코드에는 넣지 않고 환경 변수 `SLACK_CHANNEL_ID`로 받는다 |
-| K8s 로그의 Loki 라벨 이름 | (K8s 쪽 Alloy 설정 확인 필요: namespace, pod 등) |
+| K8s 로그의 Loki 라벨 이름 | `namespace`, `pod`, `container`, `app`, `node` + 공통 `env="private"`, `cluster="k8s"` (`DangUBI_GitOps/helm/alloy/values.yaml`의 `discovery.relabel "pod_logs"`) |
 | Python 버전 | 3.12 |
 
 ---
@@ -97,7 +97,7 @@ DangUBI_AIOps/
 ├── infra-drafts/            # infra 레포에 반영할 변경 초안 (적용 전 검토용)
 ├── tests/
 ├── Dockerfile
-├── Jenkinsfile              # (5단계)
+├── Jenkinsfile              # (1단계) CI: 테스트·검사·이미지 push, (5단계) CD 연동
 ├── .env.example
 └── README.md
 ```
@@ -169,6 +169,20 @@ DangUBI_AIOps/
 - 내가 검토·승인하면 infra 레포에 브랜치를 만들어 반영하고 PR로 올린다.
 - 변경 대상 파일과 이유를 표로 정리해 함께 보여준다.
 
+### 4.7 브랜치와 PR
+
+- 기존 레포 규칙을 따른다: `feature/<기능>`, `fix/<내용>`. 브랜치 이름에 단계 번호는 넣지 않는다
+- 흐름: 작업 브랜치 → `develop` (PR) → `main` (PR)
+- 단계 번호는 PR 제목에 넣는다. 예: `[1단계] 기본 분석 파이프라인`
+
+| 단계 | 브랜치 |
+| --- | --- |
+| 1단계 | `feature/alert-analysis-pipeline` |
+| 2단계 | `feature/bedrock-tool-loop` |
+| 3단계 | `feature/cloudwatch-alarms` |
+| 4단계 | `feature/anomaly-routing` |
+| 5단계 | `feature/auto-deploy` |
+
 ---
 
 ## 5. 단계별 작업
@@ -177,12 +191,14 @@ DangUBI_AIOps/
 
 Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Slack 앱 권한 목록만 작성**해준다. 실행은 내가 한다.
 
-- [ ] Bedrock 콘솔(서울 리전)에서 사용할 모델 접근 확인. Claude 계열이면 AWS Marketplace 구독이 되는지 확인
-- [ ] 에이전트 전용 IAM 사용자 생성 (Terraform이 아니라 콘솔에서. 액세스 키가 Terraform state에 남지 않게 하기 위함). 권한은 `bedrock:InvokeModel`(사용할 모델과 inference profile ARN만). 3단계에서 SQS·CloudWatch 읽기 권한 추가
-- [ ] Slack 앱 생성, Bot Token 발급 (권한: `chat:write` 등 최소한), AI 알람 채널 생성 후 봇 초대
-- [ ] 모니터링 VM에서 Bedrock, Slack으로 HTTPS 아웃바운드가 되는지 확인
+- [x] Bedrock 콘솔(서울 리전)에서 사용할 모델 접근 확인. Claude 계열이면 AWS Marketplace 구독이 되는지 확인
+- [x] 에이전트 전용 IAM 사용자 생성 (Terraform이 아니라 콘솔에서. 액세스 키가 Terraform state에 남지 않게 하기 위함). 권한은 `bedrock:InvokeModel`(사용할 모델과 inference profile ARN만). 3단계에서 SQS·CloudWatch 읽기 권한 추가
+- [x] Slack 앱 생성, Bot Token 발급 (권한: `chat:write` 등 최소한), AI 알람 채널 생성 후 봇 초대
+- [x] 모니터링 VM에서 Bedrock, Slack으로 HTTPS 아웃바운드가 되는지 확인
 
 **완료 조건:** 모니터링 VM에서 AWS CLI로 선택한 모델에 Converse 호출 1회 성공, Slack 테스트 메시지 1회 전송 성공
+
+**결과:** 2026-12-07 완료. 상세 절차와 결과는 `docs/stage0-setup.md`
 
 ---
 
@@ -204,6 +220,15 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 5. Slack 전송 (4.3 형식)
 6. `Dockerfile` (비루트 사용자로 실행, 데이터 폴더 소유자와 UID 맞추기)
 7. `README.md`: 로컬 실행 방법, 테스트용 가짜 알람 `curl` 예시
+8. `Jenkinsfile` (CI만. 배포 자동화는 5단계)
+   - `DangUBI_Collector`의 Jenkinsfile 패턴을 따른다 (Multibranch, 도구는 공식 컨테이너 이미지로 실행, MTU 1450 CI 네트워크, Slack 결과 알림)
+   - PR 빌드: Gitleaks → pytest → 이미지 빌드 → Trivy 스캔
+   - `main` 머지 빌드: 위 단계 + GHCR push (`ghcr.io/pika-chew/dangubi-aiops`, 태그 = git sha 7자리)
+   - GHCR push 인증은 기존 Jenkins Credentials(`ghcr-push`)를 재사용한다
+
+**사람이 할 일 (Claude Code는 절차만 안내)**
+- Jenkins에 Multibranch Pipeline Job 생성 (Collector Job과 같은 Branch Sources 설정)
+- GHCR 패키지가 비공개이므로, 모니터링 VM이 이미지를 받을 **읽기 전용 토큰**(`read:packages`)을 발급해 vault에 넣는다
 
 **infra 레포 변경 초안 (`infra-drafts/`)**
 1. `roles/monitoring/defaults/main.yml`: `ai_analyzer_image`, 관련 설정 변수 추가
@@ -217,11 +242,14 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 6. `roles/monitoring/tasks/main.yml`: 데이터 폴더 생성 항목에 `ai-analyzer` 추가
 7. `templates/alertmanager.yml.j2`: `ai_analyze = "true"` 매처로 에이전트 웹훅(`http://ai-analyzer:8000/webhook`)에 보내는 route를 **맨 앞**에 추가하고 `continue: true`로 기존 경로가 계속 처리되게 한다. Watchdog과 `type="event"` 경로 동작은 바뀌지 않아야 한다
 8. `files/rules/` 중 하나에 `ai_analyze: "true"` 라벨 예시 1개
+9. `roles/monitoring/tasks/main.yml`: 비공개 GHCR 이미지를 받기 위한 로그인 task (`community.docker.docker_login`, `no_log: true`, 토큰은 `vault_` 변수)
 
-**하지 않을 것:** 도구 루프, AWS 알람, 보조 경로, CI/CD
+**하지 않을 것:** 도구 루프, AWS 알람, 보조 경로, CD(infra 태그 자동 갱신, 자동 배포, 롤백)
 
 **완료 조건**
 - `pytest`가 로컬에서 통과한다 (외부 서비스 모의)
+- PR을 올리면 Jenkins CI(Gitleaks, pytest, 빌드, Trivy)가 통과한다
+- `main`에 머지하면 GHCR에 `dangubi-aiops:<git sha>` 이미지가 올라간다
 - infra 레포 변경을 반영하고 `ansible-playbook playbooks/monitoring.yml --ask-vault-pass`로 배포하면 에이전트 컨테이너가 뜬다
 - 모니터링 VM 안에서 가짜 알람을 에이전트에 보내면(예: `docker compose exec`나 Alertmanager API로 테스트 알람 발생) AI 채널에 4.3 형식 메시지가 온다
 - 같은 가짜 알람을 다시 보내면 새 메시지 대신 반복 횟수가 갱신된다
@@ -305,12 +333,12 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 
 ---
 
-### 5단계: 운영 (CI/CD, 배포, 자기 감시)
+### 5단계: 운영 (CD, 배포, 자기 감시)
 
-**목표:** 코드 push부터 모니터링 VM 배포까지 자동화하고, 에이전트 자신도 관측한다.
+**목표:** 코드 push부터 모니터링 VM 배포까지 자동화하고, 에이전트 자신도 관측한다. (CI는 1단계에서 만든다)
 
 **만들 것**
-1. 에이전트 레포 `Jenkinsfile`: 테스트(pytest) → Gitleaks → 이미지 빌드 → Trivy 스캔 → GHCR push(태그 = git sha) → infra 레포의 **에이전트 이미지 태그 변수**를 갱신하는 커밋 생성
+1. 에이전트 레포 `Jenkinsfile`에 CD 연결: 1단계 CI의 GHCR push 뒤에 infra 레포의 **에이전트 이미지 태그 변수**를 갱신하는 커밋 생성 단계를 추가
    - 기존 Lambda 파이프라인이 `processing-image.auto.tfvars.json`에 digest를 기록하는 방식과 같은 패턴으로 한다
    - 태그를 기록할 파일은 계획 단계에서 제안한다 (예: `ansible/inventory/group_vars/monitoring/ai_analyzer_image.yml`)
 2. infra 레포 배포 Job (Jenkins): 태그 파일이 바뀌면 jenkins-vm에서 Ansible을 실행해 배포
