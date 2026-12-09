@@ -11,6 +11,7 @@ from fastapi import BackgroundTasks, FastAPI
 from app import pipeline
 from app.bedrock import get_system_prompt
 from app.config import get_settings
+from app.dedup import get_dedup_store
 from app.logging_setup import configure_logging
 from app.masking import get_masker
 from app.models import WebhookPayload
@@ -27,9 +28,11 @@ async def lifespan(app: FastAPI):
     masker = get_masker()
     # 시스템 프롬프트 파일이 없거나 비어 있어도 여기서 멈춘다
     get_system_prompt()
+    # 중복 방지 DB를 만든다. 데이터 폴더(DATA_DIR)에 쓸 수 없으면 여기서 멈춘다 (볼륨 권한 문제를 바로 알 수 있게)
+    dedup = get_dedup_store()
     logger.info(
         "ai-analyzer started",
-        extra={"fields": {"model": settings.bedrock_model_id, "masking_rules": len(masker.rules)}},
+        extra={"fields": {"model": settings.bedrock_model_id, "masking_rules": len(masker.rules), "dedup_db": str(dedup.path)}},
     )
     yield
 

@@ -1,5 +1,6 @@
 import json
 import logging
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -10,6 +11,8 @@ from botocore.exceptions import ReadTimeoutError
 from app import pipeline
 from app.models import Alert, WebhookPayload
 from app.slack import SlackResult
+
+T0 = 1_765_245_000.0  # 2025-12-09 01:50 UTC
 
 PROM_RANGE = "http://prometheus:9090/api/v1/query_range"
 LOKI_RANGE = "http://loki:3100/loki/api/v1/query_range"
@@ -90,8 +93,8 @@ def make_alert(instance):
     )
 
 
-def run(alerts):
-    return pipeline.analyze_group(WebhookPayload(group_key="g1", status="firing", alerts=alerts), alerts)
+def run(alerts, now=None):
+    return pipeline.analyze_group(WebhookPayload(group_key="g1", status="firing", alerts=alerts), alerts, now=now)
 
 
 def fields_of(caplog, message):
@@ -264,3 +267,95 @@ def test_unexpected_error_is_logged_not_raised(required_env, monkeypatch, caplog
 
     assert outcome.error == "내부 오류: RuntimeError"
     assert any(record.getMessage() == "analysis crashed" for record in caplog.records)
+
+
+# ---------- 중복 방지 ----------
+
+
+@pytest.fixture
+def slack_updates(monkeypatch):
+    updates = []
+
+    def fake_update(client, token, channel, ts, text):
+        updates.append({"channel": channel, "ts": ts, "text": text})
+        return SlackResult(ok=True, ts=ts)
+
+    monkeypatch.setattr(pipeline, "update_message", fake_update)
+    return updates
+
+
+def test_repeat_in_window_updates_message_without_bedrock(
+    required_env, mock_sources, bedrock, slack_posts, slack_updates
+):
+    run([make_alert("os-cmp1")], now=T0)
+    outcome = run([make_alert("os-cmp1")], now=T0 + 5 * 60)
+
+    assert len(bedrock.requests) == 1  # 두 번째는 Bedrock을 부르지 않는다
+    assert len(slack_posts) == 1  # 새 메시지도 올리지 않는다
+    assert outcome.repeat_count == 2 and outcome.analysis is None
+    update = slack_updates[0]
+    assert (update["channel"], update["ts"]) == ("C0TEST", "1765245000.000100")
+    # 처음 글은 그대로 두고 끝에 반복 표시만 붙는다 (T0+5분 = 10:55 KST)
+    assert update["text"] == slack_posts[0]["text"] + "\n_🔁 반복 2회 · 마지막 10:55 KST_"
+
+
+def test_after_window_analyzes_again(required_env, mock_sources, bedrock, slack_posts, slack_updates):
+    run([make_alert("os-cmp1")], now=T0)
+    outcome = run([make_alert("os-cmp1")], now=T0 + 30 * 60)
+
+    assert len(bedrock.requests) == 2 and len(slack_posts) == 2
+    assert outcome.repeat_count == 1 and not slack_updates
+
+
+def test_slack_failure_releases_record(required_env, mock_sources, bedrock, monkeypatch, slack_updates):
+    monkeypatch.setattr(pipeline, "post_message", lambda *a: SlackResult(ok=False, error="not_in_channel"))
+    run([make_alert("os-cmp1")], now=T0)
+
+    # 올린 메시지가 없으니 다음 웹훅 때 다시 분석한다
+    run([make_alert("os-cmp1")], now=T0 + 60)
+
+    assert len(bedrock.requests) == 2 and not slack_updates
+
+
+def test_failed_analysis_message_is_also_deduplicated(
+    required_env, mock_sources, monkeypatch, slack_posts, slack_updates
+):
+    monkeypatch.setattr(pipeline, "collect_context", lambda *a, **k: 1 / 0)
+    run([make_alert("os-cmp1")], now=T0)
+    run([make_alert("os-cmp1")], now=T0 + 60)
+
+    assert len(slack_posts) == 1 and len(slack_updates) == 1
+
+
+def test_repeat_during_first_analysis_is_shown_when_posted(
+    required_env, mock_sources, bedrock, monkeypatch, slack_posts, slack_updates
+):
+    # 첫 분석이 Bedrock을 기다리는 동안 같은 알람이 또 들어온 상황
+    real_converse = pipeline.converse
+    repeats = []
+
+    def converse_with_repeat(*args, **kwargs):
+        repeats.append(run([make_alert("os-cmp1")], now=T0 + 10))
+        return real_converse(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "converse", converse_with_repeat)
+
+    outcome = run([make_alert("os-cmp1")], now=T0)
+
+    assert repeats[0].repeat_count == 2 and repeats[0].slack is None  # 횟수만 셌다
+    assert len(bedrock.requests) == 1 and len(slack_posts) == 1
+    assert outcome.repeat_count == 2
+    assert slack_updates[0]["text"].endswith("_🔁 반복 2회 · 마지막 10:50 KST_")
+
+
+def test_dedup_store_error_still_analyzes(required_env, mock_sources, bedrock, monkeypatch, slack_posts, caplog):
+    def broken_store():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(pipeline, "get_dedup_store", broken_store)
+
+    outcome = run([make_alert("os-cmp1")], now=T0)
+
+    # 중복 방지가 안 돼도 알람 분석은 한다
+    assert outcome.analysis is not None and len(slack_posts) == 1
+    assert any(record.getMessage() == "dedup unavailable" for record in caplog.records)

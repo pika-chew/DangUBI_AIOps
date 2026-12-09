@@ -4,10 +4,11 @@
 분석에 실패해도 메시지를 버리지 않고 알람 요약과 "AI 분석 실패(사유)"를 올린다.
 
 Bot Token으로 Slack Web API(chat.postMessage)를 부른다. 반복 알람 때 chat.update로
-같은 메시지를 고치려면(7번 커밋) 메시지 ID(ts)가 필요해서 Incoming Webhook이 아니라 Bot Token을 쓴다.
+같은 메시지를 고치려면 메시지 ID(ts)가 필요해서 Incoming Webhook이 아니라 Bot Token을 쓴다.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 
 import httpx
@@ -65,18 +66,39 @@ def build_message(
 
 def post_message(client: httpx.Client, token: str, channel: str, text: str) -> SlackResult:
     """chat.postMessage로 보낸다. 실패해도 예외를 던지지 않고 사유를 돌려준다 (토큰은 사유에 넣지 않는다)."""
+    return _call(
+        client,
+        token,
+        "chat.postMessage",
+        {
+            "channel": channel,
+            "text": text,
+            "mrkdwn": True,
+            # 링크 미리보기(Grafana 화면 등)를 펼치지 않는다
+            "unfurl_links": False,
+            "unfurl_media": False,
+        },
+    )
+
+
+def update_message(client: httpx.Client, token: str, channel: str, ts: str, text: str) -> SlackResult:
+    """이미 올린 메시지(channel + ts)의 글을 바꾼다. 반복 알람 때 새 메시지 대신 쓴다."""
+    return _call(client, token, "chat.update", {"channel": channel, "ts": ts, "text": text})
+
+
+def with_repeat_footer(text: str, count: int, last_seen: datetime) -> str:
+    """처음 올린 글 끝에 반복 횟수를 붙인다. 원래 글은 그대로 두므로 매번 처음 글에서 다시 만든다."""
+    last = last_seen.astimezone(KST).strftime("%H:%M KST")
+    footer = f"_🔁 반복 {count}회 · 마지막 {last}_"
+    return text[: MAX_TEXT_CHARS - len(footer) - 1] + "\n" + footer
+
+
+def _call(client: httpx.Client, token: str, method: str, payload: dict) -> SlackResult:
     try:
         response = client.post(
-            f"{SLACK_API}/chat.postMessage",
+            f"{SLACK_API}/{method}",
             headers={"Authorization": f"Bearer {token}"},
-            json={
-                "channel": channel,
-                "text": text,
-                "mrkdwn": True,
-                # 링크 미리보기(Grafana 화면 등)를 펼치지 않는다
-                "unfurl_links": False,
-                "unfurl_media": False,
-            },
+            json=payload,
             timeout=HTTP_TIMEOUT_SECONDS,
         )
         if response.status_code == 429:

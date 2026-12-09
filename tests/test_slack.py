@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import httpx
@@ -7,10 +8,11 @@ import respx
 from app.analysis import Analysis, Command
 from app.bedrock import BedrockResult
 from app.models import Alert
-from app.slack import build_message, post_message
+from app.slack import build_message, post_message, update_message, with_repeat_footer
 
 GRAFANA = "http://grafana.test:3000"
 POST_URL = "https://slack.com/api/chat.postMessage"
+UPDATE_URL = "https://slack.com/api/chat.update"
 
 
 def make_alert(instance="os-cmp2", **labels):
@@ -158,3 +160,29 @@ def test_network_error_does_not_leak_token(client):
 
     assert result.error.startswith("ConnectError")
     assert "xoxb" not in result.error
+
+
+# ---------- 반복 표시 ----------
+
+
+def test_repeat_footer_is_appended_in_kst():
+    text = with_repeat_footer("처음 글", 3, datetime(2026, 12, 9, 5, 30, tzinfo=UTC))
+    assert text == "처음 글\n_🔁 반복 3회 · 마지막 14:30 KST_"
+
+
+@respx.mock
+def test_update_sends_channel_ts_and_text(client):
+    route = respx.post(UPDATE_URL).respond(json={"ok": True, "ts": "111.222"})
+
+    result = update_message(client, "xoxb-test-token", "C0TEST", "111.222", "고친 글")
+
+    assert result.ok
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer xoxb-test-token"
+    assert json.loads(request.content) == {"channel": "C0TEST", "ts": "111.222", "text": "고친 글"}
+
+
+@respx.mock
+def test_update_error_is_reported(client):
+    respx.post(UPDATE_URL).respond(json={"ok": False, "error": "message_not_found"})
+    assert update_message(client, "xoxb-test-token", "C0TEST", "111.222", "글").error == "message_not_found"
