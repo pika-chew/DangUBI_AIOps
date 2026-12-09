@@ -31,6 +31,14 @@ def test_library_info_logs_are_quiet():
     assert logging.getLogger("app.pipeline").isEnabledFor(logging.INFO)
 
 
+def test_access_log_is_off_but_uvicorn_errors_remain():
+    configure_logging("INFO")
+
+    # 요청마다 남는 접속 로그는 끄고, 서버 시작·오류 로그는 남긴다
+    assert not logging.getLogger("uvicorn.access").isEnabledFor(logging.INFO)
+    assert logging.getLogger("uvicorn.error").isEnabledFor(logging.INFO)
+
+
 def test_korean_is_kept_readable():
     line = JsonFormatter().format(make_record("분석 시작"))
 

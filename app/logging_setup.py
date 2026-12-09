@@ -43,6 +43,10 @@ def configure_logging(level: str = "INFO") -> None:
         uvicorn_logger = logging.getLogger(name)
         uvicorn_logger.handlers = []
         uvicorn_logger.propagate = True
+    # 접속 로그(요청 1건마다 1줄)는 남기지 않는다. 헬스체크가 30초마다 /healthz를 불러 Loki에 쌓이기만 한다.
+    # 웹훅 요청은 앱이 "webhook accepted" 등으로 따로 남긴다.
+    # uvicorn --no-access-log만으로는 위에서 propagate를 다시 켜 효과가 없어져서 여기서 끈다
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
     # 외부 라이브러리는 경고 이상만 남긴다.
     # httpx는 요청마다 URL을 INFO로 남겨 Loki에 쌓이는 양만 늘린다 (조회 결과는 pipeline 로그에 요약된다)
