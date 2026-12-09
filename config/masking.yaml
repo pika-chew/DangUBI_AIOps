@@ -47,12 +47,13 @@ rules:
     replacement: '[PHONE]'
 
   # "vehicleId":"vehicle-001", vehicle_id=vehicle-001
+  # 가명VIN이 아닌 형식(예전 ID, 테스트용 ID)도 키 이름으로 가린다. 아래 pseudonym_id와 이중으로 막는다
   - name: vehicle_id
     pattern: '(?i)(\bvehicle_?id["'']?\s*[:=]\s*["'']?)[^"''\s,;&}]+'
     replacement: '\g<1>[VEHICLE_ID]'
 
   # 키 없이 값만 찍힌 가명 차량 ID. 가명VIN은 32바이트 해시의 Base64라 "글자 43개 + =" 모양이다
-  # 예) FakeVehicle/Id+0000000000000000000000000000=
+  # 예) FakeVehicle/Id+0000000000000000000000000000= (가짜 값)
   # 같은 모양의 다른 해시도 함께 가려지지만 분석에 필요한 값이 아니라 괜찮다
   - name: pseudonym_id
     pattern: '(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])'
