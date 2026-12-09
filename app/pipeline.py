@@ -5,8 +5,8 @@
   3. 마스킹 (글 전체에 한 번)
   4. Bedrock 호출 (1회, 도구 없이)
   5. 답 검사 (형식, 위험 명령어 걸러내기)
+  6. Slack 전송 (성공이든 실패든 올린다)
 다음 커밋에서 채운다:
-  6. Slack 전송
   7. 중복 방지
 """
 
@@ -20,19 +20,21 @@ from app.context import GroupContext, collect_context
 from app.masking import get_masker
 from app.models import Alert, WebhookPayload
 from app.prompt import build_user_message
+from app.slack import SlackResult, build_message, get_slack_client, post_message
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class AnalysisOutcome:
-    """분석 1회의 결과. 다음 커밋에서 Slack 메시지를 만들 때 쓴다."""
+    """분석 1회의 결과."""
 
     group: GroupContext | None
     analysis: Analysis | None = None
     error: str | None = None  # 실패 사유 → Slack에 "AI 분석 실패(사유)"
     bedrock: BedrockResult | None = None  # 모델 이름·토큰 수 (메시지 하단 표시)
     masked: dict[str, int] = field(default_factory=dict)
+    slack: SlackResult | None = None  # 전송 결과. 메시지 ID(ts)는 7번 커밋 중복 방지에서 쓴다
 
 
 def analyze_group(payload: WebhookPayload, alerts: list[Alert]) -> AnalysisOutcome:
@@ -54,11 +56,34 @@ def analyze_group(payload: WebhookPayload, alerts: list[Alert]) -> AnalysisOutco
         outcome = _analyze(group_key, alerts)
     except Exception as exc:
         logger.exception("analysis crashed", extra={"fields": {"group_key": group_key}})
-        return AnalysisOutcome(group=None, error=f"내부 오류: {type(exc).__name__}")
+        outcome = AnalysisOutcome(group=None, error=f"내부 오류: {type(exc).__name__}")
 
     if outcome.error:
         logger.warning("analysis failed", extra={"fields": {"group_key": group_key, "reason": outcome.error}})
+
+    # 분석에 실패해도 메시지는 올린다 (지시서 4.3: 버리지 않고 "AI 분석 실패(사유)")
+    outcome.slack = _notify(group_key, alerts, outcome)
     return outcome
+
+
+def _notify(group_key: str, alerts: list[Alert], outcome: AnalysisOutcome) -> SlackResult:
+    try:
+        settings = get_settings()
+        text = build_message(alerts, outcome.analysis, outcome.error, outcome.bedrock, settings.grafana_external_url)
+        result = post_message(
+            get_slack_client(), settings.slack_bot_token.get_secret_value(), settings.slack_channel_id, text
+        )
+    except Exception as exc:
+        logger.exception("slack notify crashed", extra={"fields": {"group_key": group_key}})
+        return SlackResult(ok=False, error=f"내부 오류: {type(exc).__name__}")
+
+    fields = {"group_key": group_key, "ok": result.ok, "ts": result.ts, "error": result.error}
+    if result.ok:
+        logger.info("slack posted", extra={"fields": fields})
+    else:
+        # 토큰 만료(invalid_auth), 봇이 채널에 없음(not_in_channel) 등. 토큰 값은 남기지 않는다
+        logger.error("slack post failed", extra={"fields": fields})
+    return result
 
 
 def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:

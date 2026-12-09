@@ -9,6 +9,7 @@ from botocore.exceptions import ReadTimeoutError
 
 from app import pipeline
 from app.models import Alert, WebhookPayload
+from app.slack import SlackResult
 
 PROM_RANGE = "http://prometheus:9090/api/v1/query_range"
 LOKI_RANGE = "http://loki:3100/loki/api/v1/query_range"
@@ -58,6 +59,19 @@ def mock_sources():
             json={"status": "success", "data": {"result": [{"stream": {}, "values": [["1000000000", SECRET_LOG_LINE]]}]}}
         )
         yield
+
+
+@pytest.fixture(autouse=True)
+def slack_posts(monkeypatch):
+    """Slack 전송 대신 보낸 글을 기록한다 (모든 테스트에 자동 적용)."""
+    posts = []
+
+    def fake_post(client, token, channel, text):
+        posts.append({"token": token, "channel": channel, "text": text})
+        return SlackResult(ok=True, ts="1765245000.000100")
+
+    monkeypatch.setattr(pipeline, "post_message", fake_post)
+    return posts
 
 
 @pytest.fixture
@@ -198,6 +212,46 @@ def test_format_error_becomes_outcome_error(required_env, mock_sources, monkeypa
     assert outcome.analysis is None
     assert outcome.error.startswith("응답 형식 오류")
     assert outcome.bedrock.output_tokens == 120
+
+
+def test_success_is_posted_to_slack(required_env, mock_sources, bedrock, slack_posts):
+    outcome = run([make_alert("os-cmp1")])
+
+    assert len(slack_posts) == 1
+    post = slack_posts[0]
+    assert (post["token"], post["channel"]) == ("xoxb-test-token", "C0TEST")
+    assert "*[AI 분석] NodeMemoryHigh · os-cmp1*" in post["text"]
+    assert "os-cmp1 메모리 부족 가능성" in post["text"]
+    assert "systemctl restart" not in post["text"]  # 걸러진 명령어는 Slack에도 안 나간다
+    # 마스킹 전 원문이 Slack에도 나가지 않는다
+    assert "hunter2" not in post["text"] and "010-1234-5678" not in post["text"]
+    assert outcome.slack.ts == "1765245000.000100"
+
+
+def test_failure_is_also_posted_to_slack(required_env, mock_sources, monkeypatch, slack_posts):
+    fake = FakeBedrock(error=ReadTimeoutError(endpoint_url="https://bedrock"))
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: fake)
+
+    run([make_alert("os-cmp1")])
+
+    assert "*AI 분석 실패* (ReadTimeoutError" in slack_posts[0]["text"]
+
+
+def test_crash_is_also_posted_to_slack(required_env, monkeypatch, slack_posts):
+    monkeypatch.setattr(pipeline, "collect_context", lambda *a, **k: 1 / 0)
+
+    run([make_alert("os-cmp1")])
+
+    assert "*AI 분석 실패* (내부 오류: ZeroDivisionError)" in slack_posts[0]["text"]
+
+
+def test_slack_failure_is_logged(required_env, mock_sources, bedrock, monkeypatch, caplog):
+    monkeypatch.setattr(pipeline, "post_message", lambda *a: SlackResult(ok=False, error="not_in_channel"))
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.slack.error == "not_in_channel"
+    assert fields_of(caplog, "slack post failed")[0]["error"] == "not_in_channel"
 
 
 def test_unexpected_error_is_logged_not_raised(required_env, monkeypatch, caplog):

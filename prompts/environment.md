@@ -13,6 +13,9 @@
 
 공통 라벨 env="private"는 온프렘 전체를 뜻합니다. 대상 이름은 instance 또는 node 라벨에 있습니다.
 
+알람 규칙은 observability-vm의 prometheus 컨테이너 안(/etc/prometheus/rules/*.yml)에 있습니다.
+규칙을 확인하라고 할 때는 파일 경로나 promtool 대신 "Prometheus 웹 화면의 Alerts·Rules 메뉴" 또는 PromQL 쿼리를 제안하십시오.
+
 ## Kubernetes 주요 namespace
 - dangubi: 서비스 워크로드 (collector, cronjob)
 - dangubi-data: PostgreSQL (CloudNativePG가 관리, 오퍼레이터는 cnpg-system)
