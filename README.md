@@ -1,2 +1,113 @@
 # DangUBI_AIOps
-UBI 프로젝트 AIOps 에이전트 (Bedrock 기반 모니터링 분석)
+
+UBI 프로젝트의 **AI 알람 분석 에이전트**. Alertmanager가 보낸 알람에 대해 주변 메트릭·로그·런북을 모아
+Amazon Bedrock으로 원인 후보와 확인 명령어를 만들고, Slack AI 알람 채널에 올린다.
+
+- 사람이 판단을 돕는 **보조 도구**다. 시스템을 바꾸는 기능은 없고, 제안하는 명령어도 읽기 전용만 남긴다.
+- 상세 설계: [docs/implementation.md](docs/implementation.md)
+
+## 동작 흐름
+
+```
+Alertmanager ──POST /webhook──▶ ai-analyzer (응답은 바로 200, 분석은 백그라운드)
+                                   │
+   0. 중복 확인 ── 30분 안에 분석한 알람이면 ──▶ 기존 Slack 메시지에 "🔁 반복 N회"만 고침 (끝)
+   1. 컨텍스트 수집: Prometheus(알람 PromQL) · Loki(알람 라벨로 셀렉터) · runbooks/<alertname>.md
+   2. 프롬프트 글 만들기 → 3. 마스킹(config/masking.yaml)
+   4. Bedrock Converse 1회 호출 → 5. 답 검사(JSON 형식, 쓰기 명령어 제거)
+   6. Slack chat.postMessage (분석에 실패해도 "AI 분석 실패(사유)"로 올린다)
+```
+
+`ai_analyze="true"` 라벨이 붙은 **firing** 알람만 분석한다. resolved는 무시한다.
+
+## 폴더 구조
+
+| 경로 | 내용 |
+| --- | --- |
+| `app/` | FastAPI 앱과 분석 파이프라인 (`main.py` → `pipeline.py`) |
+| `app/context/` | Prometheus·Loki·런북 조회 |
+| `prompts/` | 시스템 프롬프트(`system.md`)와 인프라 환경 설명(`environment.md`) |
+| `runbooks/` | 알람별 런북. 없으면 `_default.md` |
+| `config/` | Loki 라벨 매핑, 마스킹 규칙, uvicorn 로그 설정 |
+| `examples/` | 테스트용 가짜 알람 |
+| `tests/` | pytest. 외부 서비스는 모두 모의 객체 |
+
+배포 설정(Compose 서비스, env 파일, Alertmanager 경로, `ai_analyze` 라벨)은 infra 레포 `DangUBI_Infra`의
+`ansible/roles/monitoring`에 있다.
+
+## 로컬 실행 (Windows PowerShell 기준)
+
+Python 3.12 이상이 필요하다.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+# 환경 변수 파일. 값은 직접 채운다 (.env는 git에 올라가지 않는다)
+Copy-Item .env.example .env
+```
+
+`.env`에서 채울 것:
+
+- `SLACK_BOT_TOKEN`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`: 시크릿. 다른 곳에 붙여 넣지 않는다.
+- `PROMETHEUS_URL`, `LOKI_URL`: 로컬에서는 모니터링 VM에 닿는 주소(SSH 터널 등)로 바꾼다. 닿지 않아도 앱은 돌고, 메시지에 "에이전트 조회 실패"로 표시된다.
+- `DATA_DIR=./data`: 중복 방지 DB 위치. 비우면 기본값 `/data`가 되어 Windows에서는 `C:\data`에 생긴다.
+
+```powershell
+.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000 --log-config config/uvicorn-logging.json
+```
+
+시작 로그에 `"msg": "ai-analyzer started"`가 보이면 준비된 것이다. 필수 값이 빠졌으면 `설정 오류: ...`로 바로 멈춘다.
+
+## 가짜 알람 보내기
+
+[examples/alert-firing.json](examples/alert-firing.json)은 `os-cmp2`의 `NodeMemoryHigh` 알람이다.
+메트릭·로그는 `startsAt` 앞뒤 `CONTEXT_MINUTES`분을 조회하므로, **`startsAt`을 몇 분 전 시각(UTC)으로 고친 뒤** 보낸다.
+
+```powershell
+curl.exe -s -X POST http://127.0.0.1:8000/webhook -H "Content-Type: application/json" --data-binary "@examples/alert-firing.json"
+# {"status":"accepted","alerts":1}
+```
+
+- 몇 초 뒤 AI 알람 채널에 분석 메시지가 온다. 터미널 로그에서 `bedrock called`, `slack posted`를 볼 수 있다.
+- **같은 요청을 다시 보내면** Bedrock을 부르지 않고, 앞 메시지 끝에 `🔁 반복 2회 · 마지막 HH:MM KST`가 붙는다.
+  처음부터 다시 해 보려면 `data\ai-analyzer.db`를 지운다.
+- 이 요청은 실제 Bedrock(유료)과 Slack을 호출한다.
+
+## 테스트
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q
+```
+
+Bedrock, Slack, Prometheus, Loki는 모의 객체로 대신하므로 인터넷이나 자격 증명 없이 돈다.
+
+## Docker
+
+```powershell
+docker build -t dangubi-aiops:local .
+docker run --rm -p 127.0.0.1:8000:8000 --env-file .env -e DATA_DIR=/data dangubi-aiops:local
+```
+
+- 비루트 사용자(UID/GID **10002**)로 실행한다. 운영에서는 호스트 `/var/lib/monitoring/ai-analyzer`를 `/data`에 붙이므로 그 폴더 소유자도 10002여야 한다.
+- 이미지에 HEALTHCHECK(`/healthz`)가 들어 있다. 요청마다 남는 접속 로그는 끈다(헬스체크 로그가 Loki에 쌓이지 않게).
+
+## CI/CD (Jenkins)
+
+[Jenkinsfile](Jenkinsfile) — Multibranch Pipeline. 작업 브랜치 → `main` PR로 머지한다.
+
+| 단계 | PR | main |
+| --- | --- | --- |
+| Secret Scan (Gitleaks, 오탐 예외는 `.gitleaksignore`) | ✅ | ✅ |
+| Test (pytest) | ✅ | ✅ |
+| SCA (Trivy, `requirements.txt`의 HIGH/CRITICAL) | ✅ | ✅ |
+| Image Build & Scan (Trivy, 이미지의 CRITICAL) | | ✅ |
+| Push to GHCR (`ghcr.io/pika-chew/dangubi-aiops:<git sha 7자리>`) | | ✅ |
+| Sync Infra (infra 레포의 이미지 값을 새 태그·digest로 갱신) | | ✅ |
+
+모니터링 VM에 실제로 반영되는 것은 infra 레포에서 `ansible-playbook playbooks/monitoring.yml`을 실행할 때다.
+
+## 로그
+
+모든 로그는 JSON 한 줄로 stdout에 남는다 → journald → Alloy → Loki. Grafana에서 `{container="ai-analyzer"} | json`으로 본다.
+시크릿과 마스킹 전 로그 원문은 로그에 남기지 않는다.

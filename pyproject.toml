@@ -1,0 +1,10 @@
+[project]
+name = "dangubi-aiops"
+version = "0.1.0"
+description = "UBI 프로젝트 AIOps 에이전트 (Bedrock 기반 모니터링 분석)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+# 테스트에서 `import app`이 되도록 레포 루트를 경로에 넣는다
+pythonpath = ["."]
+testpaths = ["tests"]

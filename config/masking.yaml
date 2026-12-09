@@ -1,0 +1,73 @@
+# Bedrock에 보내기 전 민감정보 마스킹 규칙 (지시서 4.2)
+#
+# 모델 ID가 global. 교차 리전 추론이라 요청이 해외 리전에서 처리될 수 있다.
+# 그래서 로그·라벨에 섞인 민감정보를 이름표([PHONE] 등)로 바꿔서 보낸다.
+#
+# 규칙은 위에서부터 차례로 적용한다. 각 규칙:
+#   name: 로그에 "몇 개 가렸는지" 셀 때 쓰는 이름
+#   pattern: 파이썬 정규식. 작은따옴표로 감싸야 역슬래시가 그대로 들어간다
+#   replacement: 바꿀 글자. \g<1>은 pattern의 첫 번째 괄호에 걸린 글자(키 이름 등)를 그대로 둔다
+#
+# 일부러 가리지 않는 것: IP·호스트명·파드 이름 (내부 주소이고 분석에 꼭 필요하다)
+# 규칙이 틀리면(정규식 오류 등) 앱이 시작하지 않는다. 마스킹 없이 Bedrock에 보내는 일을 막기 위해서다.
+
+rules:
+  # ---------- 토큰·키 모양 ----------
+  - name: aws_access_key
+    pattern: '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
+    replacement: '[TOKEN]'
+
+  - name: slack_token
+    pattern: '\bxox[abprs]-[A-Za-z0-9-]{10,}'
+    replacement: '[TOKEN]'
+
+  - name: github_token
+    pattern: '\bgh[pousr]_[A-Za-z0-9]{20,}'
+    replacement: '[TOKEN]'
+
+  - name: jwt
+    pattern: '\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+'
+    replacement: '[TOKEN]'
+
+  - name: bearer_token
+    pattern: '(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}'
+    replacement: '\g<1>[TOKEN]'
+
+  # password=abc, "access_token": "xyz", db_password: ... 처럼 이름으로 알 수 있는 비밀 값
+  # 값이 따옴표로 감싸져 있으면 공백이 있어도 따옴표 안 전체를 가린다 ("p@ss w0rd" → "[SECRET]")
+  # (?!\[): 위 규칙에서 이미 [TOKEN]으로 바뀐 값은 다시 바꾸지 않는다
+  - name: secret_value
+    pattern: '(?i)(\b[\w-]*?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)["'']?\s*[:=]\s*)(?:(")(?!\[)[^"]*"|('')(?!\[)[^'']*''|(?!["''\[])[^"''\s,;&}]+)'
+    replacement: '\g<1>\g<2>\g<3>[SECRET]\g<2>\g<3>'
+
+  # ---------- 개인·차량 정보 ----------
+  # 01012345678, 010-1234-5678 (앞뒤가 숫자면 타임스탬프 등의 일부라 건너뛴다)
+  - name: phone
+    pattern: '(?<!\d)01[016789]-?\d{3,4}-?\d{4}(?!\d)'
+    replacement: '[PHONE]'
+
+  # "vehicleId":"vehicle-001", vehicle_id=vehicle-001
+  # 가명VIN이 아닌 형식(예전 ID, 테스트용 ID)도 키 이름으로 가린다. 아래 pseudonym_id와 이중으로 막는다
+  - name: vehicle_id
+    pattern: '(?i)(\bvehicle_?id["'']?\s*[:=]\s*["'']?)[^"''\s,;&}]+'
+    replacement: '\g<1>[VEHICLE_ID]'
+
+  # 키 없이 값만 찍힌 가명 차량 ID. 가명VIN은 32바이트 해시의 Base64라 "글자 43개 + =" 모양이다
+  # 예) FakeVehicle/Id+0000000000000000000000000000= (가짜 값)
+  # 같은 모양의 다른 해시도 함께 가려지지만 분석에 필요한 값이 아니라 괜찮다
+  - name: pseudonym_id
+    pattern: '(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])'
+    replacement: '[VEHICLE_ID]'
+
+  # "lat":37.509141, lon=127.06, "latitude": -33.8
+  - name: coordinate
+    pattern: '(?i)(\b(?:lat|lon|lng|latitude|longitude)["'']?\s*[:=]\s*["'']?)-?\d{1,3}(?:\.\d+)?'
+    replacement: '\g<1>[COORD]'
+
+  # 키 없이 찍힌 좌표 쌍: 37.509141, 127.063228
+  # 소수점 5자리 이상만 가린다. GPS 좌표는 보통 5~6자리이고, 에이전트가 AI에 보내는 메트릭 값은
+  # 소수점 4자리로 반올림되어 있어(app/context/prometheus.py) 겹치지 않는다.
+  # (4자리로 했을 때 메트릭 흐름 "28.4512, 28.4987"이 좌표로 가려진 적이 있다)
+  - name: coordinate_pair
+    pattern: '(?<![\d.])-?\d{1,2}\.\d{5,}\s*,\s*-?\d{1,3}\.\d{5,}(?![\d.])'
+    replacement: '[COORD]'

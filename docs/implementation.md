@@ -112,6 +112,7 @@ DangUBI_AIOps/
 | --- | --- | --- |
 | `CONTEXT_MINUTES` | 10 | 알람 전후 몇 분의 메트릭·로그를 모을지 |
 | `LOG_MAX_LINES` | 100 | 1차 컨텍스트에 넣을 로그 최대 줄 수 |
+| `CONTEXT_MAX_ALERTS` | 3 | 알람 묶음 1개에서 컨텍스트를 모을 알람 수 (나머지는 "외 N건") |
 | `DEDUP_WINDOW_MINUTES` | 30 | 같은 알람을 다시 분석하지 않을 시간 |
 | `BEDROCK_MAX_TOKENS` | 1500 | 응답 최대 토큰 |
 | `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변. 값이 비어 있으면 요청에 넣지 않는다 (Claude Haiku 5.5는 기본값이 아닌 temperature를 거부하므로, 모델 교체 시 비워 둔다) |
@@ -214,10 +215,10 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 5. Slack 전송 (4.3 형식)
 6. `Dockerfile` (비루트 사용자로 실행, 데이터 폴더 소유자와 UID 맞추기)
 7. `README.md`: 로컬 실행 방법, 테스트용 가짜 알람 `curl` 예시
-8. `Jenkinsfile` (CI만. 배포 자동화는 5단계)
+8. `Jenkinsfile` (CI + infra 이미지 값 갱신. 자동 배포·롤백은 5단계)
    - `DangUBI_Collector`의 Jenkinsfile 패턴을 따른다 (Multibranch, 도구는 공식 컨테이너 이미지로 실행, MTU 1450 CI 네트워크, Slack 결과 알림)
-   - PR 빌드: Gitleaks → pytest → 이미지 빌드 → Trivy 스캔
-   - `main` 머지 빌드: 위 단계 + GHCR push (`ghcr.io/pika-chew/dangubi-aiops`, 태그 = git sha 7자리)
+   - PR 빌드: Gitleaks → pytest → SCA (Trivy로 `requirements.txt` 검사)
+   - `main` 머지 빌드: 위 단계 + 이미지 빌드·Trivy 스캔 → GHCR push (`ghcr.io/pika-chew/dangubi-aiops`, 태그 = git sha 7자리) → infra 레포 `ansible/inventory/group_vars/monitoring/ai_analyzer_image.yml`을 새 태그·digest로 갱신
    - GHCR push 인증은 기존 Jenkins Credentials(`ghcr-push`)를 재사용한다
 
 **사람이 할 일 (Claude Code는 절차만 안내)**
