@@ -135,6 +135,8 @@ def test_vehicle_and_location_variants(masker, text, expected):
         "version 1.2345, ratio 0.5",
         "max_tokens=1500 tokens_used=57",  # token이 이름 일부일 뿐 비밀 값이 아니다
         "relatively slow, long running",  # lat·lon이 단어 속에 있어도 건드리지 않는다
+        # 실제로 겪은 버그: 메트릭 흐름(소수점 4자리)이 좌표 쌍으로 가려졌다
+        "흐름(오래된 → 최근): 28.4512, 28.4987, 28.5123, 28.6123",
     ],
 )
 def test_useful_values_are_kept(masker, text):
