@@ -20,6 +20,9 @@ MAX_ANNOTATION_CHARS = 500
 HIDDEN_LABELS = {"alertname", "ai_analyze"}
 # 로그 한 줄이 어느 스트림인지 보여 줄 라벨 (앞에서부터 최대 2개)
 STREAM_LABELS = ("pod", "container", "unit", "service", "component", "node")
+# 수집 실패 표시. 모델이 에이전트의 조회 실패(예: Loki 연결 오류)를 알람 대상의 장애로 착각한 적이 있어,
+# 누구의 문제인지 글에 분명히 적는다
+AGENT_FETCH_FAILED = "에이전트가 가져오지 못함 (분석 에이전트의 조회 문제이며 알람 대상의 상태와 무관)"
 
 
 def build_user_message(group: GroupContext, max_chars: int = MAX_PROMPT_CHARS) -> str:
@@ -70,7 +73,7 @@ def _render_metrics(metrics: MetricContext) -> list[str]:
     else:
         lines = []
     if metrics.error:
-        return [*lines, f"조회 실패: {metrics.error}"]
+        return [*lines, f"{AGENT_FETCH_FAILED}: {metrics.error}"]
     if not metrics.series:
         return [*lines, "결과 없음 (조회 범위에서 조건을 만족한 값이 없음)"]
     lines += [_render_series(series) for series in metrics.series]
@@ -93,10 +96,10 @@ def _render_series(series: SeriesSummary) -> str:
 def _render_logs(ctx: AlertContext, kept: int) -> list[str]:
     logs = ctx.logs
     if logs.skipped_reason:
-        return [f"조회하지 않음: {logs.skipped_reason}"]
+        return [f"에이전트가 조회하지 않음: {logs.skipped_reason}"]
     lines = [f"셀렉터: {logs.selector}"]
     if logs.error:
-        return [*lines, f"조회 실패: {logs.error}"]
+        return [*lines, f"{AGENT_FETCH_FAILED}: {logs.error}"]
     if not logs.lines:
         return [*lines, "조회 범위에 로그 없음"]
 

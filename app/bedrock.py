@@ -14,7 +14,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import Settings, get_settings
 
-SYSTEM_PROMPT_FILE = "system.md"
+# 시스템 프롬프트로 합쳐 보낼 파일 (순서대로)
+PROMPT_FILES = ("system.md", "environment.md")
 ERROR_MAX_CHARS = 200
 
 # 응답은 보통 몇 초지만 혼잡하면 길어진다. 60초를 넘으면 실패로 보고,
@@ -43,8 +44,16 @@ class BedrockResult:
 
 @lru_cache
 def get_system_prompt() -> str:
-    """prompts/system.md를 한 번 읽는다. 없거나 비어 있으면 앱이 시작하지 않게 예외를 던진다."""
-    path = get_settings().prompts_dir / SYSTEM_PROMPT_FILE
+    """시스템 프롬프트(역할·규칙)와 인프라 환경 설명을 한 번 읽어 합친다.
+
+    둘 중 하나라도 없거나 비어 있으면 앱이 시작하지 않게 예외를 던진다.
+    환경 설명을 따로 둔 이유: 인프라가 바뀌면 규칙은 그대로 두고 environment.md만 고치면 된다.
+    """
+    prompts_dir = get_settings().prompts_dir
+    return "\n\n".join(_read_prompt(prompts_dir / name) for name in PROMPT_FILES)
+
+
+def _read_prompt(path) -> str:
     try:
         text = path.read_text(encoding="utf-8").strip()
     except OSError as exc:

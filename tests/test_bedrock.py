@@ -172,8 +172,13 @@ def test_client_falls_back_to_default_chain_without_keys(required_env, captured_
 # ---------- 시스템 프롬프트 ----------
 
 
-def test_repo_system_prompt_is_loaded(required_env):
-    assert "읽기 전용" in get_system_prompt()
+def test_repo_system_prompt_includes_rules_and_environment(required_env):
+    prompt = get_system_prompt()
+
+    assert "읽기 전용" in prompt  # system.md
+    assert '| openstack |' in prompt  # environment.md
+    # 규칙이 먼저, 환경 설명이 뒤에 온다
+    assert prompt.index("읽기 전용") < prompt.index("# 우리 인프라 환경")
 
 
 def test_missing_system_prompt_is_error(required_env, monkeypatch, tmp_path):
@@ -183,8 +188,17 @@ def test_missing_system_prompt_is_error(required_env, monkeypatch, tmp_path):
         get_system_prompt()
 
 
+def test_missing_environment_file_is_error(required_env, monkeypatch, tmp_path):
+    (tmp_path / "system.md").write_text("규칙", encoding="utf-8")
+    monkeypatch.setenv("PROMPTS_DIR", str(tmp_path))
+
+    with pytest.raises(SystemPromptError, match="environment.md"):
+        get_system_prompt()
+
+
 def test_empty_system_prompt_is_error(required_env, monkeypatch, tmp_path):
     (tmp_path / "system.md").write_text("  \n", encoding="utf-8")
+    (tmp_path / "environment.md").write_text("환경", encoding="utf-8")
     monkeypatch.setenv("PROMPTS_DIR", str(tmp_path))
 
     with pytest.raises(SystemPromptError, match="비어"):

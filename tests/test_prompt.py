@@ -99,8 +99,9 @@ def test_collection_failures_are_explained():
 
     text = build_user_message(GroupContext(alerts=[ctx], omitted=0))
 
-    assert "PromQL: up == 0\n조회 실패: ConnectError: refused" in text
-    assert "조회하지 않음: 알람 라벨로 로그 대상을 좁힐 수 없음" in text
+    # 누구의 문제인지 분명히 적는다 (모델이 에이전트 조회 실패를 대상 장애로 착각한 적이 있다)
+    assert "PromQL: up == 0\n에이전트가 가져오지 못함 (분석 에이전트의 조회 문제이며 알람 대상의 상태와 무관): ConnectError" in text
+    assert "에이전트가 조회하지 않음: 알람 라벨로 로그 대상을 좁힐 수 없음" in text
     assert "# 런북 없음\nNodeMemoryHigh: 런북 파일 없음" in text
 
 

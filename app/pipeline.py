@@ -100,6 +100,11 @@ def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
     if confidence_capped:
         parsed.analysis.confidence = "낮음"
 
+    # 수집 실패는 코드가 이미 알고 있으므로 missing에 직접 넣는다 (모델이 빈 배열로 둔 적이 있다).
+    # 모델이 적은 항목은 그 뒤에 이어 붙인다
+    gaps = _collection_gaps(group)
+    parsed.analysis.missing = gaps + [item for item in parsed.analysis.missing if item not in gaps]
+
     logger.info(
         "analysis parsed",
         extra={
@@ -121,6 +126,23 @@ def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
 def _has_evidence(group: GroupContext) -> bool:
     """메트릭 시계열이나 로그 줄이 하나라도 있으면 True."""
     return any(ctx.metrics.series or ctx.logs.lines for ctx in group.alerts)
+
+
+def _collection_gaps(group: GroupContext) -> list[str]:
+    """가져오지 못한 자료 목록. 알람이 여러 개면 어느 알람인지 앞에 붙인다."""
+    gaps = []
+    for ctx in group.alerts:
+        prefix = f"{ctx.alert.name}({ctx.alert.labels.get('instance', '')}) " if len(group.alerts) > 1 else ""
+        if ctx.metrics.error:
+            gaps.append(f"{prefix}메트릭: 에이전트 조회 실패")
+        if ctx.logs.error:
+            gaps.append(f"{prefix}로그: 에이전트 조회 실패")
+        elif ctx.logs.skipped_reason:
+            gaps.append(f"{prefix}로그: 알람 라벨로 대상을 좁힐 수 없어 조회 생략")
+        if ctx.runbook.content is None:
+            gaps.append(f"{prefix}런북 없음")
+    # 같은 문구는 한 번만 (알람 1개일 때 접두어가 없어 겹칠 일은 없지만 안전하게)
+    return list(dict.fromkeys(gaps))
 
 
 def _log_context_summary(group_key: str, group: GroupContext) -> None:

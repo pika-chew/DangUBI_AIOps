@@ -43,3 +43,8 @@ def configure_logging(level: str = "INFO") -> None:
         uvicorn_logger = logging.getLogger(name)
         uvicorn_logger.handlers = []
         uvicorn_logger.propagate = True
+
+    # 외부 라이브러리는 경고 이상만 남긴다.
+    # httpx는 요청마다 URL을 INFO로 남겨 Loki에 쌓이는 양만 늘린다 (조회 결과는 pipeline 로그에 요약된다)
+    for name in ("httpx", "httpcore", "botocore", "boto3", "urllib3"):
+        logging.getLogger(name).setLevel(logging.WARNING)

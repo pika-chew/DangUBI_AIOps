@@ -140,6 +140,33 @@ def test_confidence_is_capped_without_metrics_and_logs(required_env, monkeypatch
     assert fields_of(caplog, "analysis parsed")[0]["confidence_capped"] is True
 
 
+@respx.mock
+def test_missing_is_filled_by_code(required_env, monkeypatch):
+    # 실제로 겪은 상황: 메트릭·로그가 다 실패했는데 모델이 missing을 빈 배열로 줬다
+    respx.get(PROM_RANGE).mock(side_effect=httpx.ConnectError("getaddrinfo failed"))
+    respx.get(LOKI_RANGE).mock(side_effect=httpx.ConnectError("getaddrinfo failed"))
+    fake = FakeBedrock(text=json.dumps({**GOOD_ANSWER, "missing": ["알람 직전 배포 이력"]}, ensure_ascii=False))
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: fake)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    # 코드가 아는 수집 실패가 먼저, 모델이 적은 항목은 그 뒤에
+    assert outcome.analysis.missing == ["메트릭: 에이전트 조회 실패", "로그: 에이전트 조회 실패", "알람 직전 배포 이력"]
+
+
+@respx.mock
+def test_missing_names_alert_when_several(required_env, bedrock):
+    respx.get(PROM_RANGE).mock(side_effect=httpx.ConnectError("x"))
+    respx.get(LOKI_RANGE).respond(json={"status": "success", "data": {"result": []}})
+
+    outcome = run([make_alert("node-1"), make_alert("node-2")])
+
+    assert outcome.analysis.missing == [
+        "NodeMemoryHigh(node-1) 메트릭: 에이전트 조회 실패",
+        "NodeMemoryHigh(node-2) 메트릭: 에이전트 조회 실패",
+    ]
+
+
 def test_confidence_is_kept_when_there_is_evidence(required_env, mock_sources, monkeypatch, caplog):
     high_confidence_bedrock(monkeypatch)  # mock_sources: 로그 1줄이 있다
     caplog.set_level(logging.INFO)
