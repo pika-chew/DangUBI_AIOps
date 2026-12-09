@@ -1,6 +1,7 @@
 import pytest
 
 from app.config import get_settings
+from app.masking import get_masker
 
 # 테스트가 개발자 PC의 실제 환경 변수나 .env에 영향을 받지 않도록 모든 설정 키를 지운다
 SETTING_KEYS = [
@@ -29,8 +30,10 @@ def isolated_env(monkeypatch, tmp_path):
     # .env를 찾지 못하도록 작업 폴더를 빈 임시 폴더로 옮긴다
     monkeypatch.chdir(tmp_path)
     get_settings.cache_clear()
+    get_masker.cache_clear()
     yield
     get_settings.cache_clear()
+    get_masker.cache_clear()
 
 
 @pytest.fixture
