@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     # ===== 동작 설정 (지시서 4.1) =====
     context_minutes: int = Field(default=10, gt=0)
     log_max_lines: int = Field(default=100, gt=0)
+    # 알람 묶음 1개에서 컨텍스트를 모을 알람 수. 나머지는 "외 N건"으로만 알린다
+    context_max_alerts: int = Field(default=3, gt=0)
     dedup_window_minutes: int = Field(default=30, gt=0)
 
     # ===== 파일 위치 =====

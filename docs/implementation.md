@@ -112,6 +112,7 @@ DangUBI_AIOps/
 | --- | --- | --- |
 | `CONTEXT_MINUTES` | 10 | 알람 전후 몇 분의 메트릭·로그를 모을지 |
 | `LOG_MAX_LINES` | 100 | 1차 컨텍스트에 넣을 로그 최대 줄 수 |
+| `CONTEXT_MAX_ALERTS` | 3 | 알람 묶음 1개에서 컨텍스트를 모을 알람 수 (나머지는 "외 N건") |
 | `DEDUP_WINDOW_MINUTES` | 30 | 같은 알람을 다시 분석하지 않을 시간 |
 | `BEDROCK_MAX_TOKENS` | 1500 | 응답 최대 토큰 |
 | `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변. 값이 비어 있으면 요청에 넣지 않는다 (Claude Haiku 5.5는 기본값이 아닌 temperature를 거부하므로, 모델 교체 시 비워 둔다) |
