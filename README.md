@@ -31,7 +31,9 @@ Alertmanager ──POST /webhook──▶ ai-analyzer (응답은 바로 200, 분
 | `config/` | Loki 라벨 매핑, 마스킹 규칙, uvicorn 로그 설정 |
 | `examples/` | 테스트용 가짜 알람 |
 | `tests/` | pytest. 외부 서비스는 모두 모의 객체 |
-| `infra-drafts/` | infra 레포(`DangUBI_Infra`)에 붙일 배포 설정 초안 |
+
+배포 설정(Compose 서비스, env 파일, Alertmanager 경로, `ai_analyze` 라벨)은 infra 레포 `DangUBI_Infra`의
+`ansible/roles/monitoring`에 있다.
 
 ## 로컬 실행 (Windows PowerShell 기준)
 

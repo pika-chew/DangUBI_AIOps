@@ -19,7 +19,6 @@ __pycache__/
 .gitignore
 tests/
 docs/
-infra-drafts/
 README.md
 CLAUDE.md
 Jenkinsfile
