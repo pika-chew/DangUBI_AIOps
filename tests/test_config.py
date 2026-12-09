@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.config import Settings, get_settings
+from app.config import Settings, SettingsError, get_settings
 
 
 def test_defaults_follow_implementation_guide(required_env):
@@ -25,6 +25,52 @@ def test_missing_required_value_fails_at_startup(required_env, monkeypatch):
         Settings()
 
     assert "slack_bot_token" in str(exc_info.value)
+
+
+def test_settings_error_does_not_leak_secret_values(required_env, monkeypatch):
+    # 실제 사고: 필수 값이 빠지자 pydantic 오류 메시지에 다른 시크릿 값이 함께 찍혔다
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-very-secret-value")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-should-not-appear")
+    monkeypatch.delenv("SLACK_CHANNEL_ID")
+    monkeypatch.setenv("BEDROCK_MAX_TOKENS", "-1")
+
+    with pytest.raises(SettingsError) as exc_info:
+        get_settings()
+
+    message = str(exc_info.value)
+    assert "slack_channel_id(missing)" in message
+    assert "bedrock_max_tokens(greater_than)" in message
+    assert "very-secret" not in message and "aws-secret" not in message
+    # 원래 오류(값이 든 메시지)가 이어 붙지 않아야 traceback에도 안 남는다
+    assert exc_info.value.__cause__ is None and exc_info.value.__suppress_context__
+
+
+def test_aws_keys_are_optional_and_empty_means_not_set(required_env, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "")
+
+    settings = get_settings()
+
+    assert settings.aws_access_key_id is None and settings.aws_secret_access_key is None
+
+
+def test_aws_keys_are_hidden_when_printed(required_env, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-value")
+
+    settings = get_settings()
+
+    assert settings.aws_secret_access_key.get_secret_value() == "test-secret-value"
+    assert "test-secret-value" not in repr(settings)
+
+
+def test_only_one_aws_key_is_error(required_env, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-id")
+
+    with pytest.raises(SettingsError, match="둘 다") as exc_info:
+        get_settings()
+
+    assert "test-access-id" not in str(exc_info.value)
 
 
 def test_empty_temperature_means_not_set(required_env, monkeypatch):

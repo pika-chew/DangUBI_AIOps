@@ -7,7 +7,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 레포 루트. 프롬프트·런북·설정 파일을 코드와 같은 이미지에 넣고 이 기준으로 찾는다
@@ -19,8 +19,12 @@ class Settings(BaseSettings):
 
     # ===== 시크릿 =====
     # SecretStr: print나 로그에 찍혀도 '**********'로만 보인다
-    # AWS 액세스 키는 boto3가 환경 변수에서 직접 읽으므로 여기서 다루지 않는다
     slack_bot_token: SecretStr
+    # IAM 사용자 ubi-aiops의 키. 설정되어 있으면 boto3에 직접 넘긴다 (app/bedrock.py).
+    # boto3는 .env 파일을 읽지 않아서, 넘기지 않으면 로컬에서 ~/.aws/credentials의 다른 키가 쓰일 수 있다.
+    # 둘 다 비어 있으면 boto3 기본 방식(환경 변수 → ~/.aws)으로 찾는다
+    aws_access_key_id: SecretStr | None = None
+    aws_secret_access_key: SecretStr | None = None
 
     # ===== Bedrock =====
     aws_region: str = "ap-northeast-2"
@@ -53,16 +57,38 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
-    @field_validator("bedrock_temperature", mode="before")
+    @field_validator("bedrock_temperature", "aws_access_key_id", "aws_secret_access_key", mode="before")
     @classmethod
-    def empty_temperature_to_none(cls, value):
+    def empty_to_none(cls, value):
         # 환경 변수를 비워 두면(BEDROCK_TEMPERATURE=) 빈 문자열이 들어오므로 "설정 안 함"으로 바꾼다
         if isinstance(value, str) and value.strip() == "":
             return None
         return value
 
+    @model_validator(mode="after")
+    def aws_keys_come_in_pairs(self):
+        # 하나만 있으면 boto3가 다른 곳의 키와 섞어 쓰거나 실패한다. 설정 실수이므로 시작할 때 막는다
+        if (self.aws_access_key_id is None) != (self.aws_secret_access_key is None):
+            raise ValueError("AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY는 둘 다 넣거나 둘 다 비워야 함")
+        return self
+
+
+class SettingsError(Exception):
+    """설정 값이 빠졌거나 틀림. 메시지에는 항목 이름과 오류 종류만 담는다."""
+
 
 @lru_cache
 def get_settings() -> Settings:
     """설정을 한 번만 읽어 재사용한다. 테스트에서는 get_settings.cache_clear()로 다시 읽는다."""
-    return Settings()
+    try:
+        return Settings()
+    except ValidationError as exc:
+        # pydantic 오류 메시지에는 읽어 들인 값 전체(토큰·키 포함)가 들어간다.
+        # 그대로 로그에 남으면 Loki까지 시크릿이 저장되므로, 항목 이름과 오류 종류만 남긴다.
+        # from None: 원래 오류(값이 든 메시지)를 이어 붙이지 않는다
+        problems = ", ".join(
+            # 여러 항목을 함께 검사하는 규칙(예: AWS 키 짝)은 항목 이름이 없어 우리가 쓴 설명을 보여 준다
+            f"{'.'.join(str(part) for part in error['loc'])}({error['type']})" if error["loc"] else error["msg"]
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+        raise SettingsError(f"설정 오류: {problems}") from None

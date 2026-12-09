@@ -1,5 +1,6 @@
 import pytest
 
+from app.bedrock import get_bedrock_client, get_system_prompt
 from app.config import get_settings
 from app.masking import get_masker
 
@@ -20,6 +21,11 @@ SETTING_KEYS = [
     "DEDUP_WINDOW_MINUTES",
     "DATA_DIR",
     "LOG_LEVEL",
+    # 테스트가 개발자 PC의 실제 AWS 자격 증명으로 Bedrock을 부르는 일이 없게 한다
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
 ]
 
 
@@ -29,11 +35,12 @@ def isolated_env(monkeypatch, tmp_path):
         monkeypatch.delenv(key, raising=False)
     # .env를 찾지 못하도록 작업 폴더를 빈 임시 폴더로 옮긴다
     monkeypatch.chdir(tmp_path)
-    get_settings.cache_clear()
-    get_masker.cache_clear()
+    caches = (get_settings, get_masker, get_system_prompt, get_bedrock_client)
+    for cached in caches:
+        cached.cache_clear()
     yield
-    get_settings.cache_clear()
-    get_masker.cache_clear()
+    for cached in caches:
+        cached.cache_clear()
 
 
 @pytest.fixture

@@ -1,43 +1,126 @@
 """알람 묶음 1개를 분석하는 흐름.
 
-지금은 컨텍스트를 모으고 요약을 로그로 남긴다. 다음 커밋에서 아래 순서로 채운다.
-  3. 컨텍스트 수집 (Prometheus, Loki, 런북)  ← 완료
-  4. 마스킹
-  5. Bedrock 호출
+  1. 컨텍스트 수집 (Prometheus, Loki, 런북)
+  2. 사용자 메시지 글 만들기
+  3. 마스킹 (글 전체에 한 번)
+  4. Bedrock 호출 (1회, 도구 없이)
+  5. 답 검사 (형식, 위험 명령어 걸러내기)
+다음 커밋에서 채운다:
   6. Slack 전송
   7. 중복 방지
 """
 
 import logging
+from dataclasses import dataclass, field
 
+from app.analysis import Analysis, parse_analysis
+from app.bedrock import BedrockResult, converse, get_bedrock_client, get_system_prompt
 from app.config import get_settings
 from app.context import GroupContext, collect_context
+from app.masking import get_masker
 from app.models import Alert, WebhookPayload
+from app.prompt import build_user_message
 
 logger = logging.getLogger(__name__)
 
 
-def analyze_group(payload: WebhookPayload, alerts: list[Alert]) -> None:
+@dataclass
+class AnalysisOutcome:
+    """분석 1회의 결과. 다음 커밋에서 Slack 메시지를 만들 때 쓴다."""
+
+    group: GroupContext | None
+    analysis: Analysis | None = None
+    error: str | None = None  # 실패 사유 → Slack에 "AI 분석 실패(사유)"
+    bedrock: BedrockResult | None = None  # 모델 이름·토큰 수 (메시지 하단 표시)
+    masked: dict[str, int] = field(default_factory=dict)
+
+
+def analyze_group(payload: WebhookPayload, alerts: list[Alert]) -> AnalysisOutcome:
     """웹훅 응답을 보낸 뒤 백그라운드에서 실행된다. 여기서 난 오류는 Alertmanager에 전달되지 않는다."""
+    group_key = payload.group_key
     logger.info(
         "analysis started",
         extra={
             "fields": {
-                "group_key": payload.group_key,
+                "group_key": group_key,
                 "alertnames": sorted({alert.name for alert in alerts}),
                 "alert_count": len(alerts),
             }
         },
     )
 
-    # 백그라운드 작업의 예외는 아무도 받아 주지 않으므로 여기서 잡아 로그로 남긴다
+    # 백그라운드 작업의 예외는 아무도 받아 주지 않으므로, 예상 못 한 오류도 여기서 잡아 실패로 남긴다
     try:
-        group = collect_context(alerts, get_settings())
-    except Exception:
-        logger.exception("context collection failed", extra={"fields": {"group_key": payload.group_key}})
-        return
+        outcome = _analyze(group_key, alerts)
+    except Exception as exc:
+        logger.exception("analysis crashed", extra={"fields": {"group_key": group_key}})
+        return AnalysisOutcome(group=None, error=f"내부 오류: {type(exc).__name__}")
 
-    _log_context_summary(payload.group_key, group)
+    if outcome.error:
+        logger.warning("analysis failed", extra={"fields": {"group_key": group_key, "reason": outcome.error}})
+    return outcome
+
+
+def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
+    settings = get_settings()
+
+    group = collect_context(alerts, settings)
+    _log_context_summary(group_key, group)
+
+    # 마스킹은 다 만든 글에 마지막으로 한 번 적용한다. 이 아래로는 마스킹된 글만 쓴다
+    masked_text, masked = get_masker().mask(build_user_message(group))
+
+    result = converse(get_bedrock_client(), settings, get_system_prompt(), masked_text)
+    logger.info(
+        "bedrock called",
+        extra={
+            "fields": {
+                "group_key": group_key,
+                "model": result.model_id,
+                "prompt_chars": len(masked_text),
+                "masked": masked,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+                "latency_ms": result.latency_ms,
+                "stop_reason": result.stop_reason,
+                "error": result.error,
+            }
+        },
+    )
+    if result.error:
+        return AnalysisOutcome(group=group, error=result.error, bedrock=result, masked=masked)
+
+    parsed = parse_analysis(result.text)
+    if parsed.error:
+        return AnalysisOutcome(group=group, error=parsed.error, bedrock=result, masked=masked)
+
+    # 프롬프트로 지시해도 모델이 자료 없이 "높음"을 줄 때가 있다(실제로 확인함).
+    # 메트릭·로그가 하나도 없으면 코드가 확신도를 "낮음"으로 내린다
+    confidence_capped = not _has_evidence(group) and parsed.analysis.confidence != "낮음"
+    if confidence_capped:
+        parsed.analysis.confidence = "낮음"
+
+    logger.info(
+        "analysis parsed",
+        extra={
+            "fields": {
+                "group_key": group_key,
+                "confidence": parsed.analysis.confidence,
+                "confidence_capped": confidence_capped,
+                "evidence": len(parsed.analysis.evidence),
+                "commands": len(parsed.analysis.commands),
+                # 걸러낸 명령어가 자주 생기면 시스템 프롬프트를 손봐야 한다는 신호다
+                "blocked_commands": len(parsed.blocked_commands),
+                "missing": len(parsed.analysis.missing),
+            }
+        },
+    )
+    return AnalysisOutcome(group=group, analysis=parsed.analysis, bedrock=result, masked=masked)
+
+
+def _has_evidence(group: GroupContext) -> bool:
+    """메트릭 시계열이나 로그 줄이 하나라도 있으면 True."""
+    return any(ctx.metrics.series or ctx.logs.lines for ctx in group.alerts)
 
 
 def _log_context_summary(group_key: str, group: GroupContext) -> None:

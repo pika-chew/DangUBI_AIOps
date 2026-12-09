@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import BackgroundTasks, FastAPI
 
 from app import pipeline
+from app.bedrock import get_system_prompt
 from app.config import get_settings
 from app.logging_setup import configure_logging
 from app.masking import get_masker
@@ -24,6 +25,8 @@ async def lifespan(app: FastAPI):
     configure_logging(settings.log_level)
     # 마스킹 규칙이 틀리면 여기서 멈춘다. 마스킹 없이 Bedrock에 보내는 일을 막기 위해서다
     masker = get_masker()
+    # 시스템 프롬프트 파일이 없거나 비어 있어도 여기서 멈춘다
+    get_system_prompt()
     logger.info(
         "ai-analyzer started",
         extra={"fields": {"model": settings.bedrock_model_id, "masking_rules": len(masker.rules)}},

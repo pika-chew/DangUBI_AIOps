@@ -1,14 +1,70 @@
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 
+import httpx
+import pytest
 import respx
+from botocore.exceptions import ReadTimeoutError
 
 from app import pipeline
 from app.models import Alert, WebhookPayload
 
 PROM_RANGE = "http://prometheus:9090/api/v1/query_range"
 LOKI_RANGE = "http://loki:3100/loki/api/v1/query_range"
-SECRET_LOG_LINE = "password=hunter2 login failed"
+# 마스킹 전 원문. Bedrock에도, 에이전트 로그에도 나가면 안 된다
+SECRET_LOG_LINE = "login failed password=hunter2 phone 010-1234-5678"
+
+GOOD_ANSWER = {
+    "cause": "os-cmp1 메모리 부족 가능성",
+    "confidence": "보통",
+    "evidence": ["로그인 실패 로그 반복"],
+    "commands": [
+        {"description": "메모리", "command": "free -m"},
+        {"description": "재시작", "command": "systemctl restart nova-compute"},
+    ],
+    "missing": [],
+}
+
+
+class FakeBedrock:
+    """boto3 bedrock-runtime 클라이언트 대신 쓴다. 받은 요청을 기록하고 정해 둔 답을 돌려준다."""
+
+    def __init__(self, text=None, error=None):
+        self.text = json.dumps(GOOD_ANSWER, ensure_ascii=False) if text is None else text
+        self.error = error
+        self.requests = []
+
+    def converse(self, **kwargs):
+        self.requests.append(kwargs)
+        if self.error:
+            raise self.error
+        return {
+            "output": {"message": {"role": "assistant", "content": [{"text": self.text}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 900, "outputTokens": 120, "totalTokens": 1020},
+            "metrics": {"latencyMs": 1800},
+        }
+
+    def sent_text(self):
+        return self.requests[-1]["messages"][0]["content"][0]["text"]
+
+
+@pytest.fixture
+def mock_sources():
+    with respx.mock:
+        respx.get(PROM_RANGE).respond(json={"status": "success", "data": {"result": []}})
+        respx.get(LOKI_RANGE).respond(
+            json={"status": "success", "data": {"result": [{"stream": {}, "values": [["1000000000", SECRET_LOG_LINE]]}]}}
+        )
+        yield
+
+
+@pytest.fixture
+def bedrock(monkeypatch):
+    fake = FakeBedrock()
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: fake)
+    return fake
 
 
 def make_alert(instance):
@@ -20,41 +76,110 @@ def make_alert(instance):
     )
 
 
-def make_payload(alerts):
-    return WebhookPayload(group_key="g1", status="firing", alerts=alerts)
+def run(alerts):
+    return pipeline.analyze_group(WebhookPayload(group_key="g1", status="firing", alerts=alerts), alerts)
 
 
-def summaries(caplog, message):
+def fields_of(caplog, message):
     return [record.fields for record in caplog.records if record.getMessage() == message]
 
 
-@respx.mock
-def test_context_summary_is_logged_without_raw_logs(required_env, caplog):
-    respx.get(PROM_RANGE).respond(json={"status": "success", "data": {"result": []}})
-    respx.get(LOKI_RANGE).respond(
-        json={"status": "success", "data": {"result": [{"stream": {}, "values": [["1000000000", SECRET_LOG_LINE]]}]}}
-    )
-    alerts = [make_alert(f"node-{i}") for i in range(4)]
+def test_full_flow_returns_safe_analysis(required_env, mock_sources, bedrock, caplog):
     caplog.set_level(logging.INFO)
 
-    pipeline.analyze_group(make_payload(alerts), alerts)
+    outcome = run([make_alert("os-cmp1")])
 
-    collected = summaries(caplog, "context collected")
-    assert len(collected) == 3
-    assert collected[0]["log_lines"] == 1
-    assert collected[0]["runbook"] == "_default.md"
-    assert summaries(caplog, "context omitted") == [{"group_key": "g1", "omitted": 1}]
-    # 마스킹 전 로그 원문은 에이전트 로그에 남지 않는다
-    assert SECRET_LOG_LINE not in caplog.text
-    assert all(SECRET_LOG_LINE not in str(record.__dict__) for record in caplog.records)
+    assert outcome.error is None
+    assert outcome.analysis.cause == "os-cmp1 메모리 부족 가능성"
+    # 위험한 명령어는 걸러진다
+    assert [c.command for c in outcome.analysis.commands] == ["free -m"]
+    assert outcome.bedrock.input_tokens == 900
+    assert fields_of(caplog, "analysis parsed")[0]["blocked_commands"] == 1
 
 
-def test_unexpected_error_is_logged_not_raised(required_env, caplog, monkeypatch):
+def test_bedrock_receives_masked_text_and_system_prompt(required_env, mock_sources, bedrock):
+    outcome = run([make_alert("os-cmp1")])
+
+    sent = bedrock.sent_text()
+    assert "hunter2" not in sent and "010-1234-5678" not in sent
+    assert "password=[SECRET]" in sent and "[PHONE]" in sent
+    assert outcome.masked == {"secret_value": 1, "phone": 1}
+    assert "읽기 전용" in bedrock.requests[-1]["system"][0]["text"]
+
+
+def test_raw_logs_never_reach_agent_logs(required_env, mock_sources, bedrock, caplog):
+    caplog.set_level(logging.INFO)
+
+    run([make_alert(f"node-{i}") for i in range(4)])
+
+    assert len(fields_of(caplog, "context collected")) == 3
+    assert fields_of(caplog, "context omitted") == [{"group_key": "g1", "omitted": 1}]
+    called = fields_of(caplog, "bedrock called")[0]
+    assert called["output_tokens"] == 120 and called["masked"]["phone"] == 3
+    for record in caplog.records:
+        assert "hunter2" not in str(record.__dict__)
+        assert "010-1234-5678" not in str(record.__dict__)
+
+
+def high_confidence_bedrock(monkeypatch):
+    fake = FakeBedrock(text=json.dumps({**GOOD_ANSWER, "confidence": "높음"}, ensure_ascii=False))
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: fake)
+
+
+@respx.mock
+def test_confidence_is_capped_without_metrics_and_logs(required_env, monkeypatch, caplog):
+    # 실제로 겪은 상황: Prometheus·Loki 연결 실패인데 모델이 "높음"으로 답했다
+    respx.get(PROM_RANGE).mock(side_effect=httpx.ConnectError("getaddrinfo failed"))
+    respx.get(LOKI_RANGE).mock(side_effect=httpx.ConnectError("getaddrinfo failed"))
+    high_confidence_bedrock(monkeypatch)
+    caplog.set_level(logging.INFO)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.analysis.confidence == "낮음"
+    assert fields_of(caplog, "analysis parsed")[0]["confidence_capped"] is True
+
+
+def test_confidence_is_kept_when_there_is_evidence(required_env, mock_sources, monkeypatch, caplog):
+    high_confidence_bedrock(monkeypatch)  # mock_sources: 로그 1줄이 있다
+    caplog.set_level(logging.INFO)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.analysis.confidence == "높음"
+    assert fields_of(caplog, "analysis parsed")[0]["confidence_capped"] is False
+
+
+def test_bedrock_failure_becomes_outcome_error(required_env, mock_sources, monkeypatch, caplog):
+    fake = FakeBedrock(error=ReadTimeoutError(endpoint_url="https://bedrock"))
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: fake)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.analysis is None
+    assert outcome.error.startswith("ReadTimeoutError")
+    assert outcome.group is not None  # Slack 실패 메시지에 알람 요약을 쓰기 위해 자료는 남긴다
+    assert fields_of(caplog, "analysis failed")[0]["reason"] == outcome.error
+
+
+def test_format_error_becomes_outcome_error(required_env, mock_sources, monkeypatch):
+    fake = FakeBedrock(text="원인은 메모리 부족입니다. kubectl delete pod x 를 실행하세요.")
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: fake)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.analysis is None
+    assert outcome.error.startswith("응답 형식 오류")
+    assert outcome.bedrock.output_tokens == 120
+
+
+def test_unexpected_error_is_logged_not_raised(required_env, monkeypatch, caplog):
     def boom(*args, **kwargs):
         raise RuntimeError("unexpected")
 
     monkeypatch.setattr(pipeline, "collect_context", boom)
 
-    pipeline.analyze_group(make_payload([make_alert("node-1")]), [make_alert("node-1")])
+    outcome = run([make_alert("node-1")])
 
-    assert any(record.getMessage() == "context collection failed" for record in caplog.records)
+    assert outcome.error == "내부 오류: RuntimeError"
+    assert any(record.getMessage() == "analysis crashed" for record in caplog.records)
