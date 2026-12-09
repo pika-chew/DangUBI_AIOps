@@ -100,7 +100,8 @@ docker run --rm -p 127.0.0.1:8000:8000 --env-file .env -e DATA_DIR=/data dangubi
 | --- | --- | --- |
 | Secret Scan (Gitleaks, 오탐 예외는 `.gitleaksignore`) | ✅ | ✅ |
 | Test (pytest) | ✅ | ✅ |
-| Image Build & Scan (Trivy, CRITICAL) | ✅ | ✅ |
+| SCA (Trivy, `requirements.txt`의 HIGH/CRITICAL) | ✅ | ✅ |
+| Image Build & Scan (Trivy, 이미지의 CRITICAL) | | ✅ |
 | Push to GHCR (`ghcr.io/pika-chew/dangubi-aiops:<git sha 7자리>`) | | ✅ |
 | Sync Infra (infra 레포의 이미지 값을 새 태그·digest로 갱신) | | ✅ |
 

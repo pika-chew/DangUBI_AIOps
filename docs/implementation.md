@@ -215,10 +215,10 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 5. Slack 전송 (4.3 형식)
 6. `Dockerfile` (비루트 사용자로 실행, 데이터 폴더 소유자와 UID 맞추기)
 7. `README.md`: 로컬 실행 방법, 테스트용 가짜 알람 `curl` 예시
-8. `Jenkinsfile` (CI만. 배포 자동화는 5단계)
+8. `Jenkinsfile` (CI + infra 이미지 값 갱신. 자동 배포·롤백은 5단계)
    - `DangUBI_Collector`의 Jenkinsfile 패턴을 따른다 (Multibranch, 도구는 공식 컨테이너 이미지로 실행, MTU 1450 CI 네트워크, Slack 결과 알림)
-   - PR 빌드: Gitleaks → pytest → 이미지 빌드 → Trivy 스캔
-   - `main` 머지 빌드: 위 단계 + GHCR push (`ghcr.io/pika-chew/dangubi-aiops`, 태그 = git sha 7자리)
+   - PR 빌드: Gitleaks → pytest → SCA (Trivy로 `requirements.txt` 검사)
+   - `main` 머지 빌드: 위 단계 + 이미지 빌드·Trivy 스캔 → GHCR push (`ghcr.io/pika-chew/dangubi-aiops`, 태그 = git sha 7자리) → infra 레포 `ansible/inventory/group_vars/monitoring/ai_analyzer_image.yml`을 새 태그·digest로 갱신
    - GHCR push 인증은 기존 Jenkins Credentials(`ghcr-push`)를 재사용한다
 
 **사람이 할 일 (Claude Code는 절차만 안내)**

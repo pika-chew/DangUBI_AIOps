@@ -1,16 +1,17 @@
 // DangUBI AIOps(AI 알람 분석 에이전트) CI/CD 파이프라인 (Multibranch Pipeline + GitHub Branch Source)
 //
 // 실행 범위 (develop 없이 작업 브랜치 → main으로 바로 머지)
-//   - 작업 브랜치 → main PR : Secret Scan → Test → Image Build & Scan
-//   - main 머지             : 위 단계 + Push to GHCR → Sync Infra
+//   - 작업 브랜치 → main PR : Secret Scan → Test → SCA
+//   - main 머지             : 위 단계 + Image Build & Scan → Push to GHCR → Sync Infra
 //
 // [중요]
 // 어떤 브랜치/PR에서 빌드가 시작될지는 이 파일이 아니라 Jenkins Multibranch Job의
 // Branch Sources 설정이 정한다. Collector Job과 같이 브랜치는 main만, PR은 "타깃과 머지한 상태"로 탐색한다.
 //
-// 빌드 구조
-//   파이썬은 따로 컴파일하지 않으므로 이미지 빌드가 곧 빌드 확인이다. 그래서 PR에서도 이미지를 만들어 검사한다.
-//   main에서는 같은 이미지를 GHCR에 push한다.
+// 빌드 구조 (Collector와 같은 나눔)
+//   PR에서는 이미지를 만들지 않고, 파이썬 패키지 목록(requirements.txt)의 취약점만 검사한다(SCA).
+//   이미지는 main에서만 만들어 OS 패키지까지 검사한 뒤 GHCR에 push한다.
+//   Dockerfile 문제는 main 빌드에서 드러나지만, 배포는 사람이 ansible을 실행할 때라 운영에는 바로 영향이 없다.
 //
 // 배포 방식
 //   main 빌드는 이미지를 GHCR에 push한 뒤, infra 레포의 INFRA_IMAGE_FILE을 새 태그·digest로 다시 써서 main에 push한다.
@@ -26,7 +27,7 @@
 //
 // Slack 알림 (빌드가 끝났을 때 결과만 한 번 보낸다)
 //  - main : 모든 결과 — 성공, infra 갱신 실패, 실패, 중단
-//  - PR   : 실패, 정상화(fixed)
+//  - PR   : 성공(직전이 실패였으면 "이전 실패 해결" 표시), 실패
 
 pipeline {
     agent any
@@ -141,21 +142,12 @@ pipeline {
             }
         }
 
-        // PR에서도 빌드해 Dockerfile이 깨지지 않았는지, 이미지에 고칠 수 있는 치명적 취약점이 없는지 본다.
-        // 이미지에는 OS 패키지(Debian)와 파이썬 패키지가 함께 있어 Trivy가 둘 다 검사한다
-        stage('Image Build & Scan') {
+        // 실행에 쓰는 파이썬 패키지(requirements.txt, 버전 고정)의 취약점. Test 단계가 만든 가상환경은 검사하지 않는다
+        // (requirements-dev.txt의 테스트 도구는 이미지에 들어가지 않으므로 대상이 아니다)
+        stage('SCA') {
             steps {
-                withDocker {
-                    // source 라벨: GHCR 패키지를 이 레포에 연결한다 (패키지 페이지·권한 상속)
-                    sh '''
-                        docker build --pull --platform "$IMAGE_PLATFORM" \
-                            --label org.opencontainers.image.source=https://github.com/pika-chew/DangUBI_AIOps \
-                            --label org.opencontainers.image.revision="$GIT_COMMIT" \
-                            -t "$IMAGE_REPO:$IMAGE_TAG" .
-                    '''
-                }
-                inContainer(env.TRIVY_IMAGE, dockerSocketArgs()) {
-                    trivyScan('trivy-image.txt', 'image --severity CRITICAL --ignore-unfixed "$IMAGE_REPO:$IMAGE_TAG"')
+                inContainer(env.TRIVY_IMAGE) {
+                    trivyScan('trivy-sca.txt', 'fs --scanners vuln --severity HIGH,CRITICAL --skip-dirs .ci-venv .')
                 }
             }
             post { failure { recordFailedStage() } }
@@ -165,6 +157,25 @@ pipeline {
         stage('Release') {
             when { branch 'main' }
             stages {
+                // 이미지에는 OS 패키지(Debian)와 파이썬 패키지가 함께 있어 Trivy가 둘 다 검사한다
+                stage('Image Build & Scan') {
+                    steps {
+                        withDocker {
+                            // source 라벨: GHCR 패키지를 이 레포에 연결한다 (패키지 페이지·권한 상속)
+                            sh '''
+                                docker build --pull --platform "$IMAGE_PLATFORM" \
+                                    --label org.opencontainers.image.source=https://github.com/pika-chew/DangUBI_AIOps \
+                                    --label org.opencontainers.image.revision="$GIT_COMMIT" \
+                                    -t "$IMAGE_REPO:$IMAGE_TAG" .
+                            '''
+                        }
+                        inContainer(env.TRIVY_IMAGE, dockerSocketArgs()) {
+                            trivyScan('trivy-image.txt', 'image --severity CRITICAL --ignore-unfixed "$IMAGE_REPO:$IMAGE_TAG"')
+                        }
+                    }
+                    post { failure { recordFailedStage() } }
+                }
+
                 stage('Push to GHCR') {
                     steps {
                         // 로그인 정보는 워크스페이스 안의 DOCKER_CONFIG에 두고, 빌드가 끝나면 cleanWs로 지운다
@@ -223,6 +234,11 @@ pipeline {
                         ? "infra에 `${env.IMAGE_TAG}` · `${shortDigest(env.IMAGE_DIGEST)}` 반영 (모니터링 VM은 `ansible-playbook playbooks/monitoring.yml` 실행 시 교체)"
                         : "infra가 이미 같은 digest를 가리킴 (변경 없음)"
                     notifyMain('good', "✅ *main 성공* · ${result}")
+                } else if (env.CHANGE_ID) {
+                    // 직전 빌드가 실패였으면 "이전 실패 해결"을 붙인다 (fixed 알림을 따로 보내지 않고 여기서 함께 처리)
+                    def fixed = currentBuild.previousBuild?.result in ['FAILURE', 'UNSTABLE']
+                    slackSend(channel: env.SLACK_CHANNEL, color: 'good',
+                              message: "✅ *${APP_NAME}* ${prLine()} 검사 통과${fixed ? ' (이전 실패 해결)' : ''} · ${buildLink()}")
                 }
             }
         }
@@ -242,14 +258,6 @@ pipeline {
             script {
                 if (env.BRANCH_NAME == 'main') {
                     notifyMain('#999999', "⚪ *main 중단* · infra는 바뀌지 않았을 수 있음 · ${buildLink('console', 'Console Output')}")
-                }
-            }
-        }
-        // ── PR: 실패하던 검사가 다시 통과 ──
-        fixed {
-            script {
-                if (env.CHANGE_ID) {
-                    slackSend(channel: env.SLACK_CHANNEL, color: 'good', message: "✅ *${APP_NAME}* ${prLine()} 검사 통과 (이전 실패 해결) · ${buildLink()}")
                 }
             }
         }
@@ -351,6 +359,9 @@ def failureDetail() {
             break
         case 'Secret Scan':
             detail = reportLink('gitleaks.json', '비밀값이 커밋에 포함됨')
+            break
+        case 'SCA':
+            detail = reportLink('trivy-sca.txt', '파이썬 패키지 취약점(HIGH/CRITICAL) 발견')
             break
         case 'Image Build & Scan':
             detail = reportLink('trivy-image.txt', '이미지 취약점(CRITICAL) 발견') ?: 'docker build 실패 (Console Output 확인)'
