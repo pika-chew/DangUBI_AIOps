@@ -1,0 +1,28 @@
+{
+  "version": "4",
+  "groupKey": "{}/{ai_analyze=\"true\"}:{alertname=\"NodeMemoryHigh\", cluster=\"openstack\", env=\"private\"}",
+  "status": "firing",
+  "receiver": "ai-analyzer",
+  "groupLabels": { "alertname": "NodeMemoryHigh", "cluster": "openstack", "env": "private" },
+  "commonLabels": { "alertname": "NodeMemoryHigh", "ai_analyze": "true" },
+  "commonAnnotations": {},
+  "externalURL": "http://alertmanager:9093",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "NodeMemoryHigh",
+        "ai_analyze": "true",
+        "severity": "warning",
+        "env": "private",
+        "cluster": "openstack",
+        "instance": "os-cmp2"
+      },
+      "annotations": { "summary": "os-cmp2 사용 가능 메모리 8.5% (README 테스트용 가짜 알람)" },
+      "startsAt": "2026-12-09T03:00:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=node_memory_MemAvailable_bytes+%2F+node_memory_MemTotal_bytes+%2A+100+%3C+10&g0.tab=1",
+      "fingerprint": "readme-example"
+    }
+  ]
+}
