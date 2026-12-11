@@ -41,6 +41,13 @@ rules:
     replacement: '\g<1>\g<2>\g<3>[SECRET]\g<2>\g<3>'
 
   # ---------- 개인·차량 정보 ----------
+  # admin@example.com, first.last+tag@mail.co.kr
+  # 도메인 끝이 .글자 2개 이상이어야 한다. 그래서 python@sha256:... 같은 이미지 digest나 user@host는 건드리지 않는다
+  # git@github.com 같은 주소도 가려지지만 분석에 필요한 값이 아니라 괜찮다
+  - name: email
+    pattern: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'
+    replacement: '[EMAIL]'
+
   # 01012345678, 010-1234-5678 (앞뒤가 숫자면 타임스탬프 등의 일부라 건너뛴다)
   - name: phone
     pattern: '(?<!\d)01[016789]-?\d{3,4}-?\d{4}(?!\d)'
