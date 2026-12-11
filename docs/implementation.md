@@ -358,7 +358,9 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
    - Holmes에 들어 있는 Prometheus 도구와 Loki 도구만 켠다 (주소는 2.2의 서비스 이름)
    - 기본으로 켜지는 나머지 도구(bash, internet, connectivity_check, kubernetes/*, skills 등)는 모두 끈다
    - `max_steps` 한도, API 키(`HOLMES_API_KEY`)
-2. 조사 지시문: 알람 내용, 우리 환경 설명(`prompts/environment.md`), 런북, 4.3 형식의 JSON 답 형식, 쓰기 명령 금지
+2. 조사 지시문 (`prompts/holmes_investigation.md`): 도구로 직접 조회하는 순서(규칙 → 메트릭 흐름 → 로그), 알람 라벨과 로그 라벨의 대응, 4.3 형식의 JSON 답 형식, 근거 규칙, 쓰기 명령 금지
+   - 전달 방식 (2-4에서 구현): 에이전트가 요청마다 `additional_system_prompt` = 이 파일 + `prompts/environment.md`, `ask` = 알람 내용 + 런북으로 보낸다. 모델은 이전 요청을 기억하지 않으므로 환경 설명은 매 요청에 들어간다
+   - JSON 형식, 근거 규칙, 명령어 규칙은 `prompts/system.md`(1단계)와 같아야 한다. 같은 `analysis.py`로 답을 검사하기 때문이다. 한쪽을 고치면 다른 쪽도 함께 고친다
 3. 로컬 실행용 compose와 테스트 스크립트: LiteLLM(2-2 이미지) + Holmes(공식 이미지). Holmes 포트는 `127.0.0.1`에만 연다. Prometheus·Loki는 SSH 터널(`ssh -N -L 9090:localhost:9090 -L 3100:localhost:3100 ...`)로 붙고, 컨테이너에서는 `host.docker.internal`로 접근한다
 
 **공식 문서·이미지로 확인한 것 (2026-12-11, HolmesGPT 0.49.0)**
