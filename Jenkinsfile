@@ -2,7 +2,14 @@
 //
 // 실행 범위 (develop 없이 작업 브랜치 → main으로 바로 머지)
 //   - 작업 브랜치 → main PR : Secret Scan → Test → SCA
-//   - main 머지             : 위 단계 + Image Build & Scan → Push to GHCR → Sync Infra
+//   - main 머지             : 위 단계 + Plan Images → Image Build & Scan → Push to GHCR → Sync Infra
+//
+// 이미지 2개 (같은 파이프라인, 바뀐 쪽만 빌드)
+//   - 에이전트(IMAGE_REPO, Dockerfile)와 LiteLLM 마스킹 프록시(LITELLM_IMAGE_REPO, llm_proxy/Dockerfile)
+//   - Plan Images가 infra 파일에 기록된 이미지 태그(= 빌드한 커밋)와 지금 커밋을 이미지별 경로로 비교해
+//     바뀐 이미지만 빌드한다. 안 바뀐 이미지는 infra 값을 그대로 두어 컨테이너가 쓸데없이 재시작되지 않게 한다
+//   - 공용 마스킹 파일(app/masking.py, config/masking.yaml)이 바뀌면 둘 다 빌드한다 (두 경로의 규칙이 같아야 함)
+//   - infra에 값이 없거나(첫 릴리스) 기록된 커밋을 찾을 수 없으면 그 이미지는 빌드한다 (안전한 쪽)
 //
 // [중요]
 // 어떤 브랜치/PR에서 빌드가 시작될지는 이 파일이 아니라 Jenkins Multibranch Job의
@@ -45,8 +52,14 @@ pipeline {
         // ===== 이미지 =====
         REGISTRY         = 'ghcr.io'
         IMAGE_REPO       = "${REGISTRY}/pika-chew/dangubi-aiops"         // GHCR 이미지 이름은 소문자만 가능
+        LITELLM_IMAGE_REPO = "${REGISTRY}/pika-chew/dangubi-aiops-litellm"
         IMAGE_PLATFORM   = 'linux/amd64'                               // 모니터링 VM 아키텍처
         GHCR_CRED_ID     = 'ghcr-push'
+
+        // 이미지별로 "이 경로가 바뀌면 다시 빌드"하는 목록 (git diff 경로, 공백으로 구분)
+        // 각 Dockerfile이 COPY하는 것과 맞춘다. config/는 에이전트가 통째로 넣으므로 masking.yaml도 포함된다
+        AGENT_PATHS      = 'Dockerfile .dockerignore requirements.txt app prompts runbooks config'
+        LITELLM_PATHS    = 'llm_proxy .dockerignore app/__init__.py app/masking.py config/masking.yaml'
 
         // ===== infra 레포 갱신 (main에 직접 push) =====
         INFRA_REPO_URL   = 'https://github.com/pika-chew/DangUBI_Infra.git'
@@ -157,26 +170,47 @@ pipeline {
         stage('Release') {
             when { branch 'main' }
             stages {
+                // infra 파일에 기록된 이미지(태그 = 그 이미지를 빌드한 커밋)와 지금 커밋을 비교해 빌드할 이미지를 정한다
+                stage('Plan Images') {
+                    steps {
+                        script {
+                            def refs = [:]
+                            withInfraRepo { infraDir ->
+                                def path = "${infraDir}/${env.INFRA_IMAGE_FILE}"
+                                refs = parseImageRefs(fileExists(path) ? readFile(path) : '')
+                            }
+                            def agent = planImage('에이전트', refs['ai_analyzer_image'], env.AGENT_PATHS)
+                            def litellm = planImage('LiteLLM', refs['ai_litellm_image'], env.LITELLM_PATHS)
+                            // 빌드하지 않는 이미지는 기존 값을 그대로 infra에 다시 쓴다 (빌드하면 Push 단계가 새 값으로 바꾼다)
+                            env.BUILD_AGENT = agent.build.toString()
+                            env.AGENT_REF = agent.old ?: ''
+                            env.AGENT_REASON = agent.reason
+                            env.BUILD_LITELLM = litellm.build.toString()
+                            env.LITELLM_REF = litellm.old ?: ''
+                            env.LITELLM_REASON = litellm.reason
+                        }
+                    }
+                    post { failure { recordFailedStage() } }
+                }
+
                 // 이미지에는 OS 패키지(Debian)와 파이썬 패키지가 함께 있어 Trivy가 둘 다 검사한다
                 stage('Image Build & Scan') {
+                    when { expression { anyImageToBuild() } }
                     steps {
-                        withDocker {
-                            // source 라벨: GHCR 패키지를 이 레포에 연결한다 (패키지 페이지·권한 상속)
-                            sh '''
-                                docker build --pull --platform "$IMAGE_PLATFORM" \
-                                    --label org.opencontainers.image.source=https://github.com/pika-chew/DangUBI_AIOps \
-                                    --label org.opencontainers.image.revision="$GIT_COMMIT" \
-                                    -t "$IMAGE_REPO:$IMAGE_TAG" .
-                            '''
-                        }
-                        inContainer(env.TRIVY_IMAGE, dockerSocketArgs()) {
-                            trivyScan('trivy-image.txt', 'image --severity CRITICAL --ignore-unfixed "$IMAGE_REPO:$IMAGE_TAG"')
+                        script {
+                            if (env.BUILD_AGENT == 'true') {
+                                buildAndScan(env.IMAGE_REPO, 'Dockerfile', 'trivy-image-agent.txt')
+                            }
+                            if (env.BUILD_LITELLM == 'true') {
+                                buildAndScan(env.LITELLM_IMAGE_REPO, 'llm_proxy/Dockerfile', 'trivy-image-litellm.txt')
+                            }
                         }
                     }
                     post { failure { recordFailedStage() } }
                 }
 
                 stage('Push to GHCR') {
+                    when { expression { anyImageToBuild() } }
                     steps {
                         // 로그인 정보는 워크스페이스 안의 DOCKER_CONFIG에 두고, 빌드가 끝나면 cleanWs로 지운다
                         withEnv(["DOCKER_CONFIG=${env.WORKSPACE}/.docker"]) {
@@ -186,17 +220,17 @@ pipeline {
                                     sh '''
                                         mkdir -p "$DOCKER_CONFIG"
                                         echo "$GHCR_TOKEN" | docker login "$REGISTRY" -u "$GHCR_USER" --password-stdin
-                                        docker push "$IMAGE_REPO:$IMAGE_TAG"
-                                        docker logout "$REGISTRY"
                                     '''
                                     script {
-                                        // GHCR 태그는 덮어쓸 수 있으므로, 배포는 digest로 고정한다
-                                        def repoDigest = sh(script: 'docker inspect --format "{{index .RepoDigests 0}}" "$IMAGE_REPO:$IMAGE_TAG"',
-                                                            returnStdout: true).trim()
-                                        env.IMAGE_DIGEST = repoDigest.substring(repoDigest.indexOf('@') + 1)
-                                        env.IMAGE_REF = "${env.IMAGE_REPO}:${env.IMAGE_TAG}@${env.IMAGE_DIGEST}"
-                                        currentBuild.description = "${env.IMAGE_REPO}:${env.IMAGE_TAG}@${shortDigest(env.IMAGE_DIGEST)}"
+                                        if (env.BUILD_AGENT == 'true') {
+                                            env.AGENT_REF = pushImage(env.IMAGE_REPO)
+                                        }
+                                        if (env.BUILD_LITELLM == 'true') {
+                                            env.LITELLM_REF = pushImage(env.LITELLM_IMAGE_REPO)
+                                        }
+                                        currentBuild.description = "${env.IMAGE_TAG} · ${builtImageNames()}"
                                     }
+                                    sh 'docker logout "$REGISTRY"'
                                 }
                             }
                         }
@@ -205,6 +239,7 @@ pipeline {
                 }
 
                 stage('Sync Infra') {
+                    when { expression { anyImageToBuild() } }
                     steps {
                         script {
                             try {
@@ -224,15 +259,25 @@ pipeline {
     post {
         always {
             archiveArtifacts artifacts: "${REPORT_DIR}/**", allowEmptyArchive: true
-            sh 'if [ -n "$IMAGE_TAG" ]; then docker image rm "$IMAGE_REPO:$IMAGE_TAG" > /dev/null 2>&1 || true; fi'   // Jenkins 서버 디스크 정리
+            // Jenkins 서버 디스크 정리 (빌드하지 않은 이미지는 없으므로 지우기 실패는 무시)
+            sh '''
+                if [ -n "$IMAGE_TAG" ]; then
+                    docker image rm "$IMAGE_REPO:$IMAGE_TAG" "$LITELLM_IMAGE_REPO:$IMAGE_TAG" > /dev/null 2>&1 || true
+                fi
+            '''
         }
         // ── main: 결과마다 한 번 ──
         success {
             script {
                 if (env.BRANCH_NAME == 'main') {
-                    def result = env.INFRA_CHANGED == 'true'
-                        ? "infra에 `${env.IMAGE_TAG}` · `${shortDigest(env.IMAGE_DIGEST)}` 반영 (모니터링 VM은 `ansible-playbook playbooks/monitoring.yml` 실행 시 교체)"
-                        : "infra가 이미 같은 digest를 가리킴 (변경 없음)"
+                    def result
+                    if (!anyImageToBuild()) {
+                        result = "이미지 변경 없음 (빌드·infra 갱신 건너뜀)"
+                    } else if (env.INFRA_CHANGED == 'true') {
+                        result = "infra 반영 (모니터링 VM은 `ansible-playbook playbooks/monitoring.yml` 실행 시 교체)\n${imageSummary()}"
+                    } else {
+                        result = "infra가 이미 같은 digest를 가리킴 (변경 없음)\n${imageSummary()}"
+                    }
                     notifyMain('good', "✅ *main 성공* · ${result}")
                 } else if (env.CHANGE_ID) {
                     // 직전 빌드가 실패였으면 "이전 실패 해결"을 붙인다 (fixed 알림을 따로 보내지 않고 여기서 함께 처리)
@@ -246,7 +291,7 @@ pipeline {
             script {
                 if (env.BRANCH_NAME == 'main' && env.INFRA_SYNC_FAILED == 'true') {
                     notifyMain('danger', "🔴 *main infra 갱신 실패* · 이미지는 push됨. `${env.INFRA_IMAGE_FILE}`을 직접 맞춰 주세요:\n" +
-                        "`ai_analyzer_image: \"${env.IMAGE_REF}\"`")
+                        "`ai_analyzer_image: \"${env.AGENT_REF}\"`\n`ai_litellm_image: \"${env.LITELLM_REF}\"`")
                 } else if (env.BRANCH_NAME == 'main') {
                     notifyMain('danger', "🔴 *main 실패* · infra의 이미지 값은 바뀌지 않음\n${failureDetail()}")
                 } else if (env.CHANGE_ID) {
@@ -283,31 +328,135 @@ def withDocker(Closure body) {
     inContainer(env.DOCKER_IMAGE, dockerSocketArgs(), body)
 }
 
-// infra 레포를 얕게 받아 INFRA_IMAGE_FILE을 새 이미지 값으로 통째로 다시 쓰고 main에 push한다.
-// 파일이 없으면(첫 릴리스) 새로 만든다. 다른 파이프라인이 그사이 main에 push했다면 rebase 후 다시 시도한다.
-def syncInfraImage() {
+// infra 레포를 얕게 받아 body에 폴더 경로를 넘긴다. body 안에서는 GIT_ASKPASS로 push도 할 수 있다.
+// 토큰을 URL이나 .git/config에 남기지 않도록 askpass로 전달한다
+def withInfraRepo(Closure body) {
     def infraDir = "${env.WORKSPACE}/.infra"
     withCredentials([usernamePassword(credentialsId: env.INFRA_CRED_ID, usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
-        // 토큰을 URL이나 .git/config에 남기지 않도록 askpass로 전달한다
         writeFile file: '.git-askpass.sh', text: '#!/bin/sh\ncase "$1" in Username*) echo "$GIT_USER" ;; *) echo "$GIT_TOKEN" ;; esac\n'
         withEnv(["GIT_ASKPASS=${env.WORKSPACE}/.git-askpass.sh", "GIT_TERMINAL_PROMPT=0", "INFRA_DIR=${infraDir}"]) {
             sh 'chmod 700 .git-askpass.sh && rm -rf "$INFRA_DIR" && git clone -q --depth 20 --branch "$INFRA_BRANCH" "$INFRA_REPO_URL" "$INFRA_DIR"'
-            writeFile file: "${infraDir}/${env.INFRA_IMAGE_FILE}", text: """\
+            body(infraDir)
+        }
+    }
+}
+
+// INFRA_IMAGE_FILE에서 `ai_..._image: "<ref>"` 줄을 읽어 {키: ref}로 돌려준다
+@NonCPS
+def parseImageRefs(String text) {
+    def refs = [:]
+    text.eachLine { line ->
+        def m = line =~ /^(ai_\w+_image):\s*"([^"]+)"\s*$/
+        if (m.find()) {
+            refs[m.group(1)] = m.group(2)
+        }
+    }
+    return refs
+}
+
+// <repo>:<태그>@<digest>에서 태그(= 이미지를 빌드한 커밋 sha 7자리)를 꺼낸다. 모양이 다르면 빈 값
+@NonCPS
+def commitOfRef(String ref) {
+    def m = ref =~ /:([0-9a-f]{7,40})@sha256:[0-9a-f]+$/
+    return m.find() ? m.group(1) : ''
+}
+
+// 이미지 하나를 빌드할지 정한다. 기록된 커밋과 지금 커밋 사이에 paths가 바뀌었으면 빌드한다
+def planImage(String label, String oldRef, String paths) {
+    def plan
+    if (!oldRef) {
+        plan = [build: true, old: null, reason: 'infra에 값 없음 (첫 릴리스)']
+    } else {
+        def sha = commitOfRef(oldRef)
+        def known = sha && sh(script: "git cat-file -e '${sha}^{commit}' 2>/dev/null", returnStatus: true) == 0
+        if (!known) {
+            plan = [build: true, old: oldRef, reason: "기록된 커밋 ${sha ?: '(태그 모양이 다름)'}을 찾을 수 없음"]
+        } else if (sh(script: "git diff --quiet '${sha}' HEAD -- ${paths}", returnStatus: true) != 0) {
+            plan = [build: true, old: oldRef, reason: "${sha} 이후 변경 있음"]
+        } else {
+            plan = [build: false, old: oldRef, reason: "${sha} 이후 변경 없음"]
+        }
+    }
+    echo "${label} 이미지: ${plan.build ? '빌드' : '유지'} (${plan.reason})"
+    return plan
+}
+
+def anyImageToBuild() {
+    env.BUILD_AGENT == 'true' || env.BUILD_LITELLM == 'true'
+}
+
+// source 라벨: GHCR 패키지를 이 레포에 연결한다 (패키지 페이지·권한 상속)
+def buildAndScan(String repo, String dockerfile, String reportName) {
+    // 실패 알림에서 어느 이미지의 어느 단계(빌드/스캔)가 실패했는지 알 수 있게 남긴다
+    env.CURRENT_IMAGE_FILE = dockerfile
+    env.CURRENT_IMAGE_REPORT = reportName
+    env.CURRENT_IMAGE_SCANNED = 'false'
+    withEnv(["BUILD_REPO=${repo}", "BUILD_DOCKERFILE=${dockerfile}"]) {
+        withDocker {
+            sh '''
+                docker build --pull --platform "$IMAGE_PLATFORM" -f "$BUILD_DOCKERFILE" \
+                    --label org.opencontainers.image.source=https://github.com/pika-chew/DangUBI_AIOps \
+                    --label org.opencontainers.image.revision="$GIT_COMMIT" \
+                    -t "$BUILD_REPO:$IMAGE_TAG" .
+            '''
+        }
+        env.CURRENT_IMAGE_SCANNED = 'true'
+        inContainer(env.TRIVY_IMAGE, dockerSocketArgs()) {
+            trivyScan(reportName, 'image --severity CRITICAL --ignore-unfixed "$BUILD_REPO:$IMAGE_TAG"')
+        }
+    }
+}
+
+// push하고 digest로 고정한 참조(<repo>:<태그>@<digest>)를 돌려준다. GHCR 태그는 덮어쓸 수 있으므로 배포는 digest로 한다
+def pushImage(String repo) {
+    def repoDigest
+    withEnv(["PUSH_REPO=${repo}"]) {
+        sh 'docker push "$PUSH_REPO:$IMAGE_TAG"'
+        repoDigest = sh(script: 'docker inspect --format "{{index .RepoDigests 0}}" "$PUSH_REPO:$IMAGE_TAG"', returnStdout: true).trim()
+    }
+    return "${repo}:${env.IMAGE_TAG}@${repoDigest.substring(repoDigest.indexOf('@') + 1)}"
+}
+
+def builtImageNames() {
+    def names = []
+    if (env.BUILD_AGENT == 'true') { names << 'agent' }
+    if (env.BUILD_LITELLM == 'true') { names << 'litellm' }
+    return names.join(', ')
+}
+
+// Slack 알림용: 이미지마다 새로 반영했는지, 유지했는지
+def imageSummary() {
+    def line = { String label, String built, String ref, String reason ->
+        def digest = ref?.contains('@') ? shortDigest(ref.substring(ref.indexOf('@') + 1)) : '-'
+        built == 'true' ? "• ${label}: `${env.IMAGE_TAG}` · `${digest}` 새로 반영" : "• ${label}: 유지 (${reason})"
+    }
+    return [line('agent', env.BUILD_AGENT, env.AGENT_REF, env.AGENT_REASON),
+            line('litellm', env.BUILD_LITELLM, env.LITELLM_REF, env.LITELLM_REASON)].join('\n')
+}
+
+// INFRA_IMAGE_FILE을 두 이미지 값으로 통째로 다시 쓰고 main에 push한다. 빌드하지 않은 이미지는 기존 값 그대로다.
+// 파일이 없으면(첫 릴리스) 새로 만든다. 다른 파이프라인이 그사이 main에 push했다면 rebase 후 다시 시도한다.
+def syncInfraImage() {
+    withInfraRepo { infraDir ->
+        writeFile file: "${infraDir}/${env.INFRA_IMAGE_FILE}", text: """\
 ---
 # DangUBI_AIOps Jenkins가 main 빌드마다 다시 쓴다. 직접 고치지 않는다
-# 태그(git sha 7자리)는 사람이 알아보기 위한 것이고, 실제로는 digest로 고정된 이미지를 받는다
-ai_analyzer_image: "${env.IMAGE_REF}"
+# 태그(git sha 7자리)는 그 이미지를 빌드한 커밋이고, 실제로는 digest로 고정된 이미지를 받는다
+# 바뀐 이미지만 새로 빌드하므로 두 이미지의 태그가 다를 수 있다
+ai_analyzer_image: "${env.AGENT_REF}"
+ai_litellm_image: "${env.LITELLM_REF}"
 """
-            def changed = sh(script: 'cd "$INFRA_DIR" && git add "$INFRA_IMAGE_FILE" && ! git diff --cached --quiet', returnStatus: true) == 0
-            env.INFRA_CHANGED = changed.toString()
-            if (!changed) {
-                echo "infra 레포가 이미 ${env.IMAGE_DIGEST}를 가리킵니다."
-                return
-            }
+        def changed = sh(script: 'cd "$INFRA_DIR" && git add "$INFRA_IMAGE_FILE" && ! git diff --cached --quiet', returnStatus: true) == 0
+        env.INFRA_CHANGED = changed.toString()
+        if (!changed) {
+            echo "infra 레포가 이미 같은 이미지 값을 가리킵니다."
+            return
+        }
+        withEnv(["BUILT_NAMES=${builtImageNames()}"]) {
             sh '''
                 cd "$INFRA_DIR"
                 git -c user.name="Jenkins" -c user.email="jenkins@dangubi.local" commit -q \
-                    -m "chore: update ai-analyzer image to ${IMAGE_TAG}" \
+                    -m "chore: update aiops images (${BUILT_NAMES}) to ${IMAGE_TAG}" \
                     -m "Deployed by ${JOB_NAME} #${BUILD_NUMBER} from DangUBI_AIOps@${GIT_COMMIT}" \
                     -m "${BUILD_URL}"
                 for attempt in 1 2 3; do
@@ -364,7 +513,13 @@ def failureDetail() {
             detail = reportLink('trivy-sca.txt', '파이썬 패키지 취약점(HIGH/CRITICAL) 발견')
             break
         case 'Image Build & Scan':
-            detail = reportLink('trivy-image.txt', '이미지 취약점(CRITICAL) 발견') ?: 'docker build 실패 (Console Output 확인)'
+            // 마지막으로 다루던 이미지가 실패한 것이다 (앞 이미지는 통과했으므로 다음으로 넘어왔다)
+            detail = env.CURRENT_IMAGE_SCANNED == 'true'
+                ? reportLink(env.CURRENT_IMAGE_REPORT, "${env.CURRENT_IMAGE_FILE} 이미지 취약점(CRITICAL) 발견")
+                : "${env.CURRENT_IMAGE_FILE ?: 'Dockerfile'} docker build 실패 (Console Output 확인)"
+            break
+        case 'Plan Images':
+            detail = 'infra 레포 읽기 또는 변경 비교 실패 (Console Output 확인)'
             break
     }
     if (detail) {

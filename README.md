@@ -130,10 +130,14 @@ curl.exe http://127.0.0.1:4000/v1/chat/completions -H "Content-Type: application
 | --- | --- | --- |
 | Secret Scan (Gitleaks, 오탐 예외는 `.gitleaksignore`) | ✅ | ✅ |
 | Test (pytest) | ✅ | ✅ |
-| SCA (Trivy, `requirements.txt`의 HIGH/CRITICAL) | ✅ | ✅ |
+| SCA (Trivy, `requirements.txt`·`llm_proxy/requirements.txt`의 HIGH/CRITICAL) | ✅ | ✅ |
+| Plan Images (infra에 기록된 이미지 커밋과 비교해 바뀐 이미지만 고름) | | ✅ |
 | Image Build & Scan (Trivy, 이미지의 CRITICAL) | | ✅ |
-| Push to GHCR (`ghcr.io/pika-chew/dangubi-aiops:<git sha 7자리>`) | | ✅ |
-| Sync Infra (infra 레포의 이미지 값을 새 태그·digest로 갱신) | | ✅ |
+| Push to GHCR (`dangubi-aiops`, `dangubi-aiops-litellm`, 태그 = git sha 7자리) | | ✅ |
+| Sync Infra (infra 레포의 이미지 값을 새 태그·digest로 갱신. 빌드하지 않은 이미지는 그대로) | | ✅ |
+
+이미지는 2개다: 에이전트(`Dockerfile`)와 LiteLLM 마스킹 프록시(`llm_proxy/Dockerfile`). main 빌드는 **바뀐 쪽만** 빌드한다.
+공용 마스킹 파일(`app/masking.py`, `config/masking.yaml`)이 바뀌면 둘 다, 문서·테스트만 바뀌면 둘 다 건너뛴다.
 
 모니터링 VM에 실제로 반영되는 것은 infra 레포에서 `ansible-playbook playbooks/monitoring.yml`을 실행할 때다.
 

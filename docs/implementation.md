@@ -329,9 +329,13 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
    - 왜: 마스킹 규칙을 에이전트(1단계 방식)와 LiteLLM이 같은 커밋에서 함께 가져가므로 두 경로의 규칙이 어긋나지 않는다. 공식 이미지에 파일을 마운트하는 방식은 infra 레포에 `masking.yaml` 사본이 생겨서 쓰지 않는다 (2026-12-11 결정)
 7. `Jenkinsfile`: 같은 파이프라인에서 이미지 2개를 다룬다 (Job을 새로 만들지 않음)
    - PR·main: Test에 hook 테스트 포함
-   - main: 에이전트 이미지와 LiteLLM 이미지를 **매번 둘 다** 빌드하고 Trivy로 검사한 뒤, 같은 git sha 태그로 push한다 (`ghcr.io/pika-chew/dangubi-aiops`, `ghcr.io/pika-chew/dangubi-aiops-litellm`)
-   - Sync Infra: `ai_analyzer_image.yml`에 `ai_litellm_image`를 추가해 두 이미지 값을 한 커밋으로 기록한다
-   - Slack 결과 알림에 두 이미지를 모두 표시한다
+   - main: **바뀐 이미지만** 빌드하고 Trivy로 검사한 뒤 git sha 태그로 push한다 (`ghcr.io/pika-chew/dangubi-aiops`, `ghcr.io/pika-chew/dangubi-aiops-litellm`)
+     - 판단: infra 파일에 기록된 이미지 태그(= 그 이미지를 빌드한 커밋)와 지금 커밋을 이미지별 경로로 `git diff` 한다 (Plan Images 단계)
+     - 에이전트 경로: `Dockerfile`, `requirements.txt`, `app/`, `prompts/`, `runbooks/`, `config/` / LiteLLM 경로: `llm_proxy/`, `app/masking.py`, `config/masking.yaml`. 공용 마스킹 파일이 바뀌면 둘 다 빌드한다
+     - infra에 값이 없거나 기록된 커밋을 찾을 수 없으면 그 이미지는 빌드한다. 문서·테스트만 바뀌면 빌드와 infra 갱신을 건너뛴다
+     - 왜: 안 바뀐 이미지까지 다시 만들면 digest가 바뀌어 다음 배포 때 컨테이너가 쓸데없이 재시작되고, 안 바뀐 이미지의 새 CVE 때문에 다른 이미지 배포가 막힐 수 있다 (2026-12-11 결정)
+   - Sync Infra: `ai_analyzer_image.yml`에 `ai_litellm_image`를 추가해 두 이미지 값을 한 커밋으로 기록한다. 빌드하지 않은 이미지는 기존 값을 그대로 둔다
+   - Slack 결과 알림에 이미지별로 "새로 반영 / 유지(사유)"를 표시한다
    - LiteLLM 이미지에서 Trivy CRITICAL이 나오면 base 이미지 버전 조정 또는 예외 처리를 그때 함께 정한다
 
 **완료 조건**
