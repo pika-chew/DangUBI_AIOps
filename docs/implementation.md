@@ -100,7 +100,7 @@ DangUBI_AIOps/
 │   ├── slack.py             # AI 채널 메시지 작성·전송
 │   ├── sqs_worker.py        # (3단계) AWS 알람 수신
 │   └── anomaly.py           # (4단계) 보조 경로 감지
-├── litellm/                 # (2단계) LiteLLM 프록시 설정, 마스킹 hook (config/masking.yaml 공유)
+├── llm_proxy/               # (2단계) LiteLLM 프록시 설정, 마스킹 hook (config/masking.yaml 공유). litellm 패키지와 이름이 겹치지 않게 llm_proxy로 둔다
 ├── holmes/                  # (2단계) Holmes 설정 (켜는 도구, 단계 한도, 모델 주소), 조사 지시문
 ├── prompts/system.md
 ├── runbooks/                # <alertname>.md, _default.md
@@ -319,13 +319,13 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 
 #### 2-2. LiteLLM 마스킹 프록시
 
-**에이전트 레포에 만들 것 (`litellm/`)**
+**에이전트 레포에 만들 것 (`llm_proxy/`)**
 1. 프록시 설정: 모델 이름 1개(Haiku 4.5)만 노출, 리전 ap-northeast-2, 마스터 키는 환경 변수
 2. 마스킹 hook: 요청의 모든 메시지(도구 결과 포함)를 `config/masking.yaml` 규칙으로 마스킹한다. 마스킹 중 오류가 나면 요청을 막는다. PoC에 있던 요청 캡처 코드는 넣지 않는다
 3. 요청·응답 본문을 로그나 DB에 남기지 않는 설정
 4. `config/masking.yaml`에 이메일 규칙 추가
 5. 테스트: hook 단위 테스트 (가짜 민감정보가 마스킹되는지, 오류 시 막는지)
-6. LiteLLM 전용 이미지 (`litellm/Dockerfile`): 버전을 고정한 공식 LiteLLM 이미지에 hook, 프록시 설정, `config/masking.yaml`을 넣는다. 에이전트와 **별도 이미지, 별도 컨테이너**다
+6. LiteLLM 전용 이미지 (`llm_proxy/Dockerfile`): `python:3.12-slim`에 버전을 고정한 `litellm[proxy]`를 pip로 설치하고 hook, 프록시 설정, `config/masking.yaml`을 넣는다 (공식 이미지는 쓰지 않는 DB 도구까지 들어 있어 크고 취약점 검사에 걸리기 쉽다). 에이전트와 **별도 이미지, 별도 컨테이너**다
    - 왜: 마스킹 규칙을 에이전트(1단계 방식)와 LiteLLM이 같은 커밋에서 함께 가져가므로 두 경로의 규칙이 어긋나지 않는다. 공식 이미지에 파일을 마운트하는 방식은 infra 레포에 `masking.yaml` 사본이 생겨서 쓰지 않는다 (2026-12-11 결정)
 7. `Jenkinsfile`: 같은 파이프라인에서 이미지 2개를 다룬다 (Job을 새로 만들지 않음)
    - PR·main: Test에 hook 테스트 포함

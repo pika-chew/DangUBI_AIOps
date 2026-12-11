@@ -1,0 +1,29 @@
+# LiteLLM 프록시 설정 (지시서 2-2)
+#
+# Holmes는 이 프록시를 OpenAI 형식 주소처럼 부른다. 프록시는 마스킹 hook을 거친 요청만
+# Bedrock Claude Haiku 4.5(Converse API)로 보낸다.
+# AWS 키와 마스터 키는 환경 변수로 받는다. 이 파일에 값을 쓰지 않는다 (레포가 공개).
+
+model_list:
+  # Holmes가 쓸 수 있는 모델은 이 하나뿐이다
+  - model_name: haiku
+    litellm_params:
+      model: bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0
+      aws_region_name: ap-northeast-2
+      aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID
+      aws_secret_access_key: os.environ/AWS_SECRET_ACCESS_KEY
+
+litellm_settings:
+  # 마스킹 hook (masking_hook.py의 proxy_handler_instance)
+  callbacks: masking_hook.proxy_handler_instance
+  # Bedrock이 받지 않는 OpenAI 전용 파라미터는 오류 대신 빼고 보낸다
+  drop_params: true
+  # 요청·응답 본문을 LiteLLM 로그와 콜백 기록에 남기지 않는다 (마스킹 전 원문이 지나가는 곳이라)
+  turn_off_message_logging: true
+  set_verbose: false
+
+general_settings:
+  # 프록시를 부를 때 필요한 키. Holmes에만 준다
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # 사용량 기록을 저장하지 않는다 (DB도 두지 않는다)
+  disable_spend_logs: true
