@@ -101,9 +101,10 @@ Holmes가 부르는 모든 모델 요청을 `config/masking.yaml`로 마스킹�
 ```powershell
 docker build -f llm_proxy/Dockerfile -t dangubi-aiops-litellm:local .
 
-# AWS 키는 화면에 찍지 말고 환경 변수로만 넘긴다. 마스터 키는 로컬 확인용 아무 값
+# AWS 키는 화면에 찍지 말고 환경 변수로만 넘긴다. 마스터 키는 로컬 확인용으로 아무 값이나 정한다
+$env:LITELLM_MASTER_KEY = Read-Host "로컬 확인용 마스터 키"
 docker run --rm -p 127.0.0.1:4000:4000 `
-  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e LITELLM_MASTER_KEY=sk-local-test `
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e LITELLM_MASTER_KEY `
   dangubi-aiops-litellm:local
 ```
 
@@ -113,7 +114,7 @@ curl.exe http://127.0.0.1:4000/health/liveliness
 
 # 요청 1회. 컨테이너 로그에 {"event": "masking_done", ..., "masked": {...}}가 남는다
 curl.exe http://127.0.0.1:4000/v1/chat/completions -H "Content-Type: application/json" `
-  -H "Authorization: Bearer sk-local-test" `
+  -H "Authorization: Bearer $env:LITELLM_MASTER_KEY" `
   -d '{\"model\":\"haiku\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"hi from a@b.io\"}]}'
 ```
 
