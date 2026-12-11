@@ -68,6 +68,19 @@ def test_phone_numbers_are_masked(masker, text):
     assert mask(masker, text) == "call [PHONE] now"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("login failed for admin@example.com", "login failed for [EMAIL]"),
+        ('{"email":"first.last+tag@mail.co.kr"}', '{"email":"[EMAIL]"}'),
+        ("mail to a@b.io, c@d.io", "mail to [EMAIL], [EMAIL]"),
+    ],
+    ids=["plain", "json-subdomain", "two"],
+)
+def test_emails_are_masked(masker, text, expected):
+    assert mask(masker, text) == expected
+
+
 def test_lambda_message_is_masked(masker):
     # Lambda가 다루는 실제 메시지 모양 (DangUBI_Lambda/lambda-python/run_local.py)
     line = '{"vehicleId":"vehicle-001","ts":1793575800100,"ty":4,"pld":{"tid":354,"lat":37.509141,"lon":127.063228,"sp":70}}'
@@ -135,6 +148,7 @@ def test_vehicle_and_location_variants(masker, text, expected):
         "version 1.2345, ratio 0.5",
         "max_tokens=1500 tokens_used=57",  # token이 이름 일부일 뿐 비밀 값이 아니다
         "relatively slow, long running",  # lat·lon이 단어 속에 있어도 건드리지 않는다
+        "image python@sha256:abc123 on user@host",  # 도메인 끝(.com 등)이 없으면 이메일이 아니다
         # 실제로 겪은 버그: 메트릭 흐름(소수점 4자리)이 좌표 쌍으로 가려졌다
         "흐름(오래된 → 최근): 28.4512, 28.4987, 28.5123, 28.6123",
     ],

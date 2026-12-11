@@ -29,6 +29,7 @@ Alertmanager ──POST /webhook──▶ ai-analyzer (응답은 바로 200, 분
 | `prompts/` | 시스템 프롬프트(`system.md`)와 인프라 환경 설명(`environment.md`) |
 | `runbooks/` | 알람별 런북. 없으면 `_default.md` |
 | `config/` | Loki 라벨 매핑, 마스킹 규칙, uvicorn 로그 설정 |
+| `llm_proxy/` | (2단계) LiteLLM 마스킹 프록시: hook, 프록시 설정, 이미지 |
 | `examples/` | 테스트용 가짜 알람 |
 | `tests/` | pytest. 외부 서비스는 모두 모의 객체 |
 
@@ -92,6 +93,36 @@ docker run --rm -p 127.0.0.1:8000:8000 --env-file .env -e DATA_DIR=/data dangubi
 - 비루트 사용자(UID/GID **10002**)로 실행한다. 운영에서는 호스트 `/var/lib/monitoring/ai-analyzer`를 `/data`에 붙이므로 그 폴더 소유자도 10002여야 한다.
 - 이미지에 HEALTHCHECK(`/healthz`)가 들어 있다. 요청마다 남는 접속 로그는 끈다(헬스체크 로그가 Loki에 쌓이지 않게).
 
+## LiteLLM 마스킹 프록시 (2단계)
+
+Holmes가 부르는 모든 모델 요청을 `config/masking.yaml`로 마스킹한 뒤에만 Bedrock Haiku 4.5로 보내는 프록시다.
+에이전트와 별도 이미지다. 에이전트의 마스킹 코드(`app/masking.py`)와 규칙을 함께 넣으므로 **레포 루트에서** 빌드한다.
+
+```powershell
+docker build -f llm_proxy/Dockerfile -t dangubi-aiops-litellm:local .
+
+# AWS 키는 화면에 찍지 말고 환경 변수로만 넘긴다. 마스터 키는 로컬 확인용으로 아무 값이나 정한다
+$env:LITELLM_MASTER_KEY = Read-Host "로컬 확인용 마스터 키"
+docker run --rm -p 127.0.0.1:4000:4000 `
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e LITELLM_MASTER_KEY `
+  dangubi-aiops-litellm:local
+```
+
+```powershell
+# 생존 확인 (키 없이)
+curl.exe http://127.0.0.1:4000/health/liveliness
+
+# 요청 1회. 컨테이너 로그에 {"event": "masking_done", ..., "masked": {...}}가 남는다
+curl.exe http://127.0.0.1:4000/v1/chat/completions -H "Content-Type: application/json" `
+  -H "Authorization: Bearer $env:LITELLM_MASTER_KEY" `
+  -d '{\"model\":\"haiku\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"hi from a@b.io\"}]}'
+```
+
+- 비루트 사용자(UID/GID **10003**)로 실행한다. 데이터 폴더는 없다.
+- 채팅 요청만 받는다. 그 밖의 요청(임베딩 등)과 마스킹 중 오류가 난 요청은 Bedrock으로 보내지 않고 오류를 돌려준다.
+- 로그에는 가린 개수만 남고 요청·응답 본문은 남지 않는다 (`turn_off_message_logging`).
+- 스트리밍 요청(`"stream": true`)은 Bedrock `ConverseStream`으로 나간다. 이때 IAM에 `bedrock:InvokeModelWithResponseStream`이 필요하다 (지시서 2-1).
+
 ## CI/CD (Jenkins)
 
 [Jenkinsfile](Jenkinsfile) — Multibranch Pipeline. 작업 브랜치 → `main` PR로 머지한다.
@@ -100,10 +131,14 @@ docker run --rm -p 127.0.0.1:8000:8000 --env-file .env -e DATA_DIR=/data dangubi
 | --- | --- | --- |
 | Secret Scan (Gitleaks, 오탐 예외는 `.gitleaksignore`) | ✅ | ✅ |
 | Test (pytest) | ✅ | ✅ |
-| SCA (Trivy, `requirements.txt`의 HIGH/CRITICAL) | ✅ | ✅ |
+| SCA (Trivy, `requirements.txt`·`llm_proxy/requirements.txt`의 HIGH/CRITICAL) | ✅ | ✅ |
+| Plan Images (infra에 기록된 이미지 커밋과 비교해 바뀐 이미지만 고름) | | ✅ |
 | Image Build & Scan (Trivy, 이미지의 CRITICAL) | | ✅ |
-| Push to GHCR (`ghcr.io/pika-chew/dangubi-aiops:<git sha 7자리>`) | | ✅ |
-| Sync Infra (infra 레포의 이미지 값을 새 태그·digest로 갱신) | | ✅ |
+| Push to GHCR (`dangubi-aiops`, `dangubi-aiops-litellm`, 태그 = git sha 7자리) | | ✅ |
+| Sync Infra (infra 레포의 이미지 값을 새 태그·digest로 갱신. 빌드하지 않은 이미지는 그대로) | | ✅ |
+
+이미지는 2개다: 에이전트(`Dockerfile`)와 LiteLLM 마스킹 프록시(`llm_proxy/Dockerfile`). main 빌드는 **바뀐 쪽만** 빌드한다.
+공용 마스킹 파일(`app/masking.py`, `config/masking.yaml`)이 바뀌면 둘 다, 문서·테스트만 바뀌면 둘 다 건너뛴다.
 
 모니터링 VM에 실제로 반영되는 것은 infra 레포에서 `ansible-playbook playbooks/monitoring.yml`을 실행할 때다.
 

@@ -14,8 +14,6 @@ from pathlib import Path
 
 import yaml
 
-from app.config import get_settings
-
 MASKING_FILE = "masking.yaml"
 # replacement 안의 \g<1>, \1 같은 괄호 참조
 GROUP_REFERENCE = re.compile(r"\\g<(\d+)>|\\(\d+)")
@@ -84,4 +82,8 @@ def _parse_rule(index: int, item) -> MaskingRule:
 @lru_cache
 def get_masker() -> Masker:
     """규칙을 한 번만 읽어 재사용한다. 규칙을 바꾸면 앱을 재시작해야 반영된다."""
+    # 에이전트 설정은 여기서만 불러온다. LiteLLM 프록시 이미지는 이 파일을 함께 쓰지만
+    # 에이전트 설정(환경 변수, pydantic-settings)이 없으므로 Masker만 쓴다 (litellm/mask_request.py)
+    from app.config import get_settings
+
     return Masker.from_file(get_settings().config_dir / MASKING_FILE)

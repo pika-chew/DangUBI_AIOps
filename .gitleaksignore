@@ -3,3 +3,7 @@
 
 # Bedrock 오류 메시지 속 모델 ID(anthropic.claude-...)를 API 키로 오인. 시크릿 아님
 f02e6413edf011184147e3b21f1698c3c0137b7f:docs/stage0-setup.md:generic-api-key:20
+
+# README의 LiteLLM 로컬 확인 예시에 적은 로컬 테스트용 마스터 키(sk-local-test)를 curl 인증 헤더로 인식. 시크릿 아님
+# (이후 커밋에서는 환경 변수로 바꿨지만, Gitleaks는 이전 커밋도 검사하므로 예외로 둔다)
+bb39cf2ec5fa4d27e0ad6166310e15882daac85a:README.md:curl-auth-header:112
