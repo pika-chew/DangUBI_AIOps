@@ -11,6 +11,7 @@
 - 에이전트는 모니터링 VM(observability-vm)의 기존 Docker Compose 스택에 서비스 하나로 추가되는 Python 프로그램이다.
 - 에이전트가 알람을 받아 메트릭·로그를 모으고, AWS Bedrock을 호출해 원인 후보를 받은 뒤 AI 알람 채널에 올린다.
 - 판단은 Bedrock이 하고, 데이터 조회·도구 실행·전송은 모두 에이전트가 한다.
+- **2단계부터는 조사를 HolmesGPT(오픈소스 조사 에이전트)가 맡는다.** 에이전트는 알람 접수, 중복 방지, 결과 검사, Slack 전송과 비상용 분석(1단계 방식)을 계속 맡는다. Holmes가 부르는 모든 모델 호출은 LiteLLM 프록시에서 마스킹한 뒤 Bedrock으로 나간다. 그래서 모니터링 VM의 AI 관련 서비스는 3개(`ai-analyzer`, `holmes`, `litellm`)가 된다 (5장 2단계).
 - **모든 통신은 에이전트가 먼저 여는 아웃바운드(HTTPS)다.** AWS에서 모니터링 VM으로 들어오는 연결을 만들지 않는다.
 
 ---
@@ -51,8 +52,10 @@
 | Loki | `http://loki:3100` |
 | Alertmanager | `http://alertmanager:9093` |
 | 에이전트 (Alertmanager가 웹훅을 보낼 주소) | `http://ai-analyzer:8000/webhook` |
+| (2단계) LiteLLM 프록시 | `http://litellm:4000` |
+| (2단계) Holmes 서버 | `http://holmes:<포트>` (포트는 2-3에서 확인) |
 
-에이전트 포트는 **호스트에 열지 않는다**(같은 네트워크의 Alertmanager만 접근). 로컬 디버깅이 필요하면 `127.0.0.1`에만 바인딩한다.
+에이전트 포트는 **호스트에 열지 않는다**(같은 네트워크의 Alertmanager만 접근). Holmes와 LiteLLM 포트도 같은 규칙을 따른다. 로컬 디버깅이 필요하면 `127.0.0.1`에만 바인딩한다.
 
 ### 2.3 사람이 채울 정보
 
@@ -60,7 +63,8 @@
 | --- | --- |
 | 에이전트 코드 Git 레포 | `pika-chew/DangUBI_AIOps` |
 | 이미지 레지스트리 경로 (GHCR) | `ghcr.io/pika-chew/dangubi-aiops` |
-| Bedrock 모델 ID (1차) | Amazon Nova 2 Lite (`global.amazon.nova-2-lite-v1:0`). Claude Haiku 5.5는 현재 계정에서 사용 불가라 나중에 시도 |
+| Bedrock 모델 ID (1단계, 2단계 비상용) | Amazon Nova 2 Lite (`global.amazon.nova-2-lite-v1:0`) |
+| Bedrock 모델 ID (2단계 조사) | Claude Haiku 4.5 (`global.anthropic.claude-haiku-4-5-20251001-v1:0`). Claude Haiku 5.5는 계정에서 사용 불가 |
 | Slack AI 알람 채널 ID | `C0CQ39GJNJD` (앱 이름: `DangUBI AIOps`). 코드에는 넣지 않고 환경 변수 `SLACK_CHANNEL_ID`로 받는다 |
 | K8s 로그의 Loki 라벨 이름 | `namespace`, `pod`, `container`, `app`, `node` + 공통 `env="private"`, `cluster="k8s"` (`DangUBI_GitOps/helm/alloy/values.yaml`의 `discovery.relabel "pod_logs"`) |
 | Python 버전 | 3.12 |
@@ -70,6 +74,8 @@
 ## 3. 기술 스택과 레포 구조
 
 - Python 3.12, FastAPI(웹훅 수신), httpx(HTTP 조회), boto3(Bedrock Converse API, SQS, CloudWatch), Slack Web API(`chat.postMessage`, `chat.update`)
+- (2단계) HolmesGPT: 알람을 받아 메트릭·로그 조회 도구를 스스로 골라 쓰며 원인을 찾는 오픈소스 조사 에이전트(CNCF Sandbox, Apache-2.0). HTTP 서버 모드로 띄워 에이전트가 호출한다
+- (2단계) LiteLLM 프록시: 여러 모델 API를 한 주소로 묶어 주는 프록시. 여기서는 Holmes와 Bedrock 사이에서 요청을 마스킹하는 검문소로 쓴다
 - AI 채널은 Bot Token으로 보낸다. 반복 횟수 갱신(`chat.update`)이 필요하기 때문이다. 기존 채널의 Incoming Webhook은 건드리지 않는다.
 - 설정은 환경 변수로 받는다. 값은 코드에 하드코딩하지 않는다.
 - 프롬프트와 런북은 코드가 아니라 **마크다운 파일**로 관리해, 코드를 고치지 않고 수정할 수 있게 한다.
@@ -83,17 +89,22 @@ DangUBI_AIOps/
 ├── app/
 │   ├── main.py              # FastAPI, /webhook, /healthz, (5단계) /metrics
 │   ├── config.py            # 환경 변수 로딩
-│   ├── context/             # Prometheus, Loki, Alertmanager, (3단계) CloudWatch 조회
-│   ├── bedrock.py           # Converse 호출, (2단계) 도구 루프
-│   ├── tools.py             # (2단계) 도구 정의와 실행
-│   ├── masking.py           # Bedrock 전송 전 민감정보 마스킹
+│   ├── pipeline.py          # 분석 흐름. (2단계) ANALYSIS_MODE에 따라 Holmes 또는 1단계 방식, 실패 시 1단계 방식
+│   ├── holmes_client.py     # (2단계) Holmes HTTP API 호출, 시간 한도
+│   ├── context/             # Prometheus, Loki 조회 (1단계 방식·비상용 분석에서 사용)
+│   ├── prompt.py            # 1단계 방식 프롬프트 조립
+│   ├── bedrock.py           # Converse 1회 호출 (1단계 방식·비상용 분석)
+│   ├── analysis.py          # 모델 답 형식 검사, 쓰기 명령 차단
+│   ├── masking.py           # Bedrock 전송 전 민감정보 마스킹 (1단계 방식)
 │   ├── dedup.py             # 중복 방지
 │   ├── slack.py             # AI 채널 메시지 작성·전송
 │   ├── sqs_worker.py        # (3단계) AWS 알람 수신
 │   └── anomaly.py           # (4단계) 보조 경로 감지
+├── litellm/                 # (2단계) LiteLLM 프록시 설정, 마스킹 hook (config/masking.yaml 공유)
+├── holmes/                  # (2단계) Holmes 설정 (켜는 도구, 단계 한도, 모델 주소), 조사 지시문
 ├── prompts/system.md
 ├── runbooks/                # <alertname>.md, _default.md
-├── config/                  # 마스킹 패턴, (3단계) AWS 알람 허용 목록 등
+├── config/                  # 마스킹 패턴, Loki 라벨 매핑, (3단계) AWS 알람 허용 목록 등
 ├── infra-drafts/            # infra 레포에 반영할 변경 초안 (적용 전 검토용)
 ├── tests/
 ├── Dockerfile
@@ -116,15 +127,25 @@ DangUBI_AIOps/
 | `DEDUP_WINDOW_MINUTES` | 30 | 같은 알람을 다시 분석하지 않을 시간 |
 | `BEDROCK_MAX_TOKENS` | 1500 | 응답 최대 토큰 |
 | `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변. 값이 비어 있으면 요청에 넣지 않는다 (Claude Haiku 5.5는 기본값이 아닌 temperature를 거부하므로, 모델 교체 시 비워 둔다) |
-| `AGENT_MAX_ITERATIONS` | 3 | (2단계) 도구 루프 최대 반복 |
-| `TOOL_MAX_LOOKBACK_MINUTES` | 180 | (2단계) 도구 1회 조회 최대 기간 |
-| `TOOL_MAX_RESULT_LINES` | 200 | (2단계) 도구 결과 최대 줄 수 |
+| `ANALYSIS_MODE` | `holmes` | (2단계) `holmes`: Holmes 조사, 실패 시 1단계 방식 / `basic`: 1단계 방식만 (비교·긴급 전환용) |
+| `HOLMES_URL` | `http://holmes:<포트>` | (2단계) Holmes 서버 주소 |
+| `HOLMES_TIMEOUT_SECONDS` | 180 | (2단계) Holmes 조사 1회 최대 시간. 넘으면 1단계 방식으로 전환 |
+
+Holmes 쪽 한도는 `holmes/` 설정 파일에 둔다 (환경 변수가 아님).
+
+| 설정 | 임시값 | 의미 |
+| --- | --- | --- |
+| `max_steps` | 10 | (2단계) Holmes 조사 1회의 최대 단계(모델 호출) 수 |
+| 도구 조회 기간·결과 크기 한도 | 미정 | Holmes 기본 도구에서 걸 수 있는지 2-3에서 확인한다 |
 
 ### 4.2 마스킹
 
 - 모델 호출이 해외 리전에서 처리될 수 있으므로, **Bedrock에 보내기 전에 로그·라벨의 민감정보를 마스킹**한다.
 - 1차 대상: 이메일, 전화번호, 차량 식별자(VIN 등), 위도·경도 좌표, 토큰·키 형태의 문자열.
 - 패턴은 `config/` 아래 설정 파일로 관리해 추가할 수 있게 한다. 마스킹 동작은 단위 테스트로 확인한다.
+- (2단계) Holmes 경로는 Holmes가 Bedrock을 직접 부르지 않고 **LiteLLM 프록시를 거친다.** 프록시의 마스킹 hook이 같은 `config/masking.yaml`로 모든 요청(도구 결과 포함)을 마스킹하고, 마스킹 중 오류가 나면 요청을 보내지 않고 막는다.
+- (2단계) Holmes 컨테이너에는 AWS 키를 주지 않는다. AWS 키는 LiteLLM에만 둔다. 그래서 Holmes가 프록시를 건너뛰고 Bedrock을 부를 수 없다 (`AWS_EC2_METADATA_DISABLED=true`도 함께 설정).
+- 현재 `config/masking.yaml`에는 이메일 규칙이 없다. 2-2에서 추가한다.
 
 ### 4.3 AI 채널 메시지 형식
 
@@ -149,6 +170,7 @@ DangUBI_AIOps/
 - 링크의 Grafana 주소는 infra 레포의 `grafana_external_url` 값을 환경 변수로 받아 쓴다.
 - 분석에 실패하면 메시지를 버리지 않고, 알람 요약과 함께 "AI 분석 실패(사유)"를 올린다.
 - 메시지 하단에 사용 모델, 입력·출력 토큰 수, (2단계부터) 도구 호출 횟수를 작게 표시한다.
+- (2단계) 하단에 분석 방식을 함께 표시한다: `Holmes 조사 · 도구 N회` 또는 `기본 분석` (Holmes 실패로 전환된 경우 `Holmes 실패(사유) → 기본 분석`).
 
 ### 4.4 시스템 프롬프트 (`prompts/system.md`) 초안 요구사항
 
@@ -163,6 +185,7 @@ DangUBI_AIOps/
 
 - 에이전트 로그는 JSON 한 줄 형식으로 stdout에 남긴다. Compose의 journald 로깅을 통해 Alloy → Loki로 수집된다 (`alloy_journal_containers`에 `ai-analyzer` 추가 필요).
 - 로그에 시크릿, 마스킹 전 원문 로그를 남기지 않는다.
+- (2단계) LiteLLM은 요청·응답 본문을 로그나 DB에 남기지 않게 설정한다 (verbose 로그 끔, 요청 저장 끔). 마스킹 전 원문이 프록시를 지나가기 때문이다. `holmes`, `litellm`도 `alloy_journal_containers`에 추가한다.
 
 ### 4.6 infra 레포 변경 방식
 
@@ -253,29 +276,113 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 
 ---
 
-### 2단계: 도구 루프
+### 2단계: Holmes 조사 (HolmesGPT + LiteLLM 마스킹 프록시)
 
-**목표:** Bedrock이 자료가 부족하다고 판단하면 에이전트가 도구를 실행해 추가 자료를 준다.
+**목표:** 알람이 들어오면 조사 담당 AI(HolmesGPT)가 메트릭·로그를 스스로 골라 조회하며 원인을 좁히고, 에이전트가 그 결과를 검사해 AI 채널에 올린다. Holmes가 실패하면 1단계 방식(비상용 분석)으로 메시지를 반드시 보낸다.
 
-**만들 것**
-1. 도구 3개 (이름은 아래를 기본으로 하되 더 나은 이름 제안 가능)
+**결정 배경**
+- 도구 루프를 직접 만드는 대신 HolmesGPT를 쓴다. 조사 루프, 도구 연결, 단계 한도를 직접 만들고 유지할 필요가 없기 때문이다.
+- 2026-12-11 로컬 PoC 결과 (가짜 도구, 시나리오 2개, 9회 실행):
+  - 9회 모두 완료했고, 쓰기 명령 제안은 0건이었다.
+  - 프록시를 거친 모델 요청에서 가짜 민감정보가 Bedrock으로 나간 경우는 0건이었다. 프록시를 건너뛴 직접 호출은 AWS 키가 없어 실패했다.
+  - 알람당 비용은 약 $0.03(입력 약 28k 토큰), CLI 기준 실행 시간은 50~80초였다.
+- 조사 모델은 Claude Haiku 4.5로 한다. 같은 PoC에서 Nova 2 Lite는 쓰기 명령을 제안한 경우가 있어(6회 중 2회) 조사용으로 쓰지 않는다. Nova 2 Lite는 비상용 분석에 그대로 쓴다.
 
-   | 도구 | 입력 | 동작 |
-   | --- | --- | --- |
-   | `query_prometheus` | PromQL, 조회 기간(분) | Prometheus 범위 조회 |
-   | `query_loki` | LogQL, 조회 기간(분), 최대 줄 수 | Loki 로그 조회 |
-   | `get_active_alerts` | 조회 기간(분) | Alertmanager 현재 활성 알람 목록 |
+**구성**
 
-2. Converse API `toolConfig`로 도구 정의 전달, 응답에 `toolUse`가 있으면 실행 후 `toolResult`로 재호출하는 루프
-3. 제한: `AGENT_MAX_ITERATIONS`, `TOOL_MAX_LOOKBACK_MINUTES`, `TOOL_MAX_RESULT_LINES`. 같은 도구·같은 인자 반복 요청은 실행하지 않고 오류 결과로 돌려준다
-4. 도구 결과도 마스킹 후 전달한다
-5. 루프가 최종 답을 못 내면(횟수 초과, 호출 오류) 1차 컨텍스트만으로 1회 분석으로 돌아가고, 메시지에 그 사실을 표시한다
-6. 도구 호출 내역(도구 이름, 인자, 결과 줄 수, 소요 시간)을 로그에 남긴다
+```
+Alertmanager → ai-analyzer ─(ANALYSIS_MODE=holmes)→ holmes ─ 조회(읽기) → prometheus, loki
+                    │                                  └─ 모델 호출 → litellm(마스킹) → Bedrock Haiku 4.5
+                    │  Holmes 실패·시간 초과
+                    └→ 1단계 방식 (context → masking → Bedrock Nova 2 Lite 1회)
+                    ↓
+               analysis.py 검사 → Slack
+```
+
+- **비상용 분석(1단계 방식)의 역할:** Holmes, LiteLLM, Haiku 중 하나가 실패해도 분석 메시지가 나가게 한다. 이 경로는 셋 중 어느 것에도 의존하지 않는다. `ANALYSIS_MODE=basic`으로 두 방식을 비교할 때도 쓴다.
+
+이 단계는 아래 순서로 나눠 진행한다. 각 하위 단계도 계획 → 승인 → 구현 → 확인 순서를 따른다.
+
+#### 2-1. AWS 계정 준비 (사람이 직접 한다)
+
+Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
+
+- [ ] 프로젝트 계정에서 Anthropic 모델 사용 목적 양식(use case) 제출
+- [ ] 0단계 IAM 사용자에 Haiku 4.5 global inference profile ARN과, 그 프로필이 가리키는 foundation model ARN에 대한 `bedrock:InvokeModel` 추가 (기존 Nova 권한 유지)
+
+**완료 조건:** 모니터링 VM에서 AWS CLI로 Haiku 4.5 Converse 호출 1회 성공
+
+#### 2-2. LiteLLM 마스킹 프록시
+
+**에이전트 레포에 만들 것 (`litellm/`)**
+1. 프록시 설정: 모델 이름 1개(Haiku 4.5)만 노출, 리전 ap-northeast-2, 마스터 키는 환경 변수
+2. 마스킹 hook: 요청의 모든 메시지(도구 결과 포함)를 `config/masking.yaml` 규칙으로 마스킹한다. 마스킹 중 오류가 나면 요청을 막는다. PoC에 있던 요청 캡처 코드는 넣지 않는다
+3. 요청·응답 본문을 로그나 DB에 남기지 않는 설정
+4. `config/masking.yaml`에 이메일 규칙 추가
+5. 테스트: hook 단위 테스트 (가짜 민감정보가 마스킹되는지, 오류 시 막는지)
+6. 설정 파일을 모니터링 VM에 전달하는 방법을 계획 단계에서 제안한다 (공식 이미지 + 파일 마운트, 또는 CI에서 이미지로 빌드)
 
 **완료 조건**
-- 도구 루프 단위 테스트(모의 Bedrock 응답으로 toolUse → toolResult → 최종 답) 통과
-- 반복 제한·중복 요청 차단·fallback이 테스트로 확인된다
-- 실제 테스트 알람에서 도구 호출 기록이 로그에 남고, 메시지에 도구 호출 횟수가 표시된다
+- `pytest` 통과
+- 로컬에서 프록시를 띄워 가짜 민감정보가 든 요청을 보내면, Bedrock으로 나가는 요청에 원문이 0건이다
+
+#### 2-3. Holmes 설정
+
+**에이전트 레포에 만들 것 (`holmes/`)**
+1. Holmes 설정 파일
+   - 모델 주소 = LiteLLM 프록시. Holmes에는 AWS 키를 주지 않고 `AWS_EC2_METADATA_DISABLED=true`를 설정한다
+   - Holmes에 들어 있는 Prometheus 도구와 Loki 도구만 켠다 (주소는 2.2의 서비스 이름)
+   - 기본으로 켜지는 나머지 도구(bash, internet, connectivity_check, kubernetes/*, skills 등)는 모두 끈다
+   - `max_steps` 한도, API 키(`HOLMES_API_KEY`)
+2. 조사 지시문: 알람 내용, 우리 환경 설명(`prompts/environment.md`), 런북, 4.3 형식의 JSON 답 형식, 쓰기 명령 금지
+3. 계획 단계에서 공식 문서로 확인할 것: 이미지 이름과 태그(고정), 서버 포트, 정확한 도구 이름과 설정 키, 켠 도구가 읽기 조회만 하는지, 조회 기간과 결과 크기 한도를 걸 수 있는지
+
+**완료 조건**
+- 로컬에서 SSH 터널로 실제 Prometheus·Loki에 붙인 Holmes가, 과거 알람 1건을 조사해 JSON 답을 낸다
+- 조사 중 호출된 도구가 켠 도구뿐이다 (Holmes 로그로 확인)
+
+#### 2-4. 에이전트 수정
+
+**에이전트 레포에 만들 것**
+1. `config.py`: `ANALYSIS_MODE`, `HOLMES_URL`, `HOLMES_TIMEOUT_SECONDS`, Holmes API 키 (4.1)
+2. `holmes_client.py`: Holmes HTTP API 호출, 시간 한도, 답과 도구 호출 수·토큰 수 추출
+3. `pipeline.py`: `ANALYSIS_MODE=holmes`이면 Holmes를 먼저 호출한다. 호출 실패, 시간 초과, `analysis.py` 검사 실패 중 하나면 1단계 방식으로 전환하고 사유를 기록한다
+4. `slack.py`: 하단에 분석 방식과 도구 호출 수 표시 (4.3)
+5. 로그: Holmes 호출 결과(성공·실패 사유, 소요 시간, 도구 호출 수, 토큰 수)
+6. 테스트: Holmes 응답 모의 객체로 정상, 시간 초과, 형식 오류, 쓰기 명령 포함 경우를 각각 확인하고, `basic` 모드가 Holmes를 부르지 않는지 확인
+
+**완료 조건**
+- `pytest` 통과 (Holmes, Bedrock, Slack 모두 모의)
+- `ANALYSIS_MODE=basic`에서 1단계와 같은 메시지가 나온다
+
+#### 2-5. 로컬 통합 테스트
+
+1. 로컬에서 에이전트, Holmes, LiteLLM을 함께 띄우고 Prometheus·Loki는 SSH 터널로 연결한다 (실행 방법은 README에 추가)
+2. 실제로 났던 알람 3~5건을 두 모드로 각각 분석해 결과를 비교한다 (원인 정확도, 지연, 토큰·비용)
+3. Holmes 컨테이너를 끈 상태에서 알람을 보내 비상용 분석으로 전환되는지 확인한다
+
+**완료 조건:** 비교 결과표가 있고, Holmes를 끈 상태에서도 Slack 메시지가 나간다
+
+#### 2-6. infra 반영 (`infra-drafts/` → 승인 후 infra 레포)
+
+1. `roles/monitoring/defaults/main.yml`: Holmes·LiteLLM 이미지와 설정 변수
+2. `roles/monitoring/templates/docker-compose.yml.j2`: `holmes`, `litellm` 서비스 추가 (`logging: *journald`, `restart: unless-stopped`, `mem_limit`, 호스트 포트 열지 않음, 기존 서비스 수정 없음)
+3. env 파일 템플릿 (0600, `no_log: true`): LiteLLM에는 AWS 키와 마스터 키를 넣는다. Holmes에는 API 키와 LiteLLM 마스터 키만 넣는다. 에이전트에는 Holmes API 키를 추가한다
+4. `inventory/group_vars/monitoring/vars.yml`: `vault_` 변수 참조, `alloy_journal_containers`에 `holmes`, `litellm` 추가
+5. `vault.yml`에 추가할 **키 이름 목록만** 안내
+6. 설정 파일 전달 (2-2에서 정한 방식)
+
+**완료 조건**
+- `ansible-playbook playbooks/monitoring.yml --ask-vault-pass` 후 세 컨테이너가 뜨고, 기존 모니터링 컨테이너는 재시작되지 않는다
+- 모니터링 VM에서 테스트 알람을 보내면 AI 채널에 `Holmes 조사 · 도구 N회` 메시지가 온다
+- Holmes 컨테이너를 멈추면 `기본 분석` 메시지가 온다
+
+#### 2-7. 운영 관찰
+
+- 일정 기간(기간은 그때 정한다) Holmes 모드로 운영하면서 알람별 지연, 토큰·비용, 비상용 분석 전환 횟수와 사유를 기록한다
+- 결과를 보고 한도값(`max_steps`, `HOLMES_TIMEOUT_SECONDS`)을 조정한다
+
+**하지 않을 것:** 서버·클러스터에 직접 묻는 도구(kubectl, ssh 등), CloudWatch 도구(3단계), Holmes 자체 Slack 연동(Robusta SaaS 필요), 상태를 바꾸는 모든 도구
 
 ---
 
@@ -294,7 +401,7 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 **에이전트 레포에 만들 것**
 1. SQS 롱폴링 워커: 앱 안의 백그라운드 작업으로 실행. SNS로 감싼 CloudWatch 알람 메시지를 파싱. `ALARM` 상태만 처리
 2. 허용 목록: `config/aws_alarms.yaml`에 있는 알람 이름만 분석 (기본 경로). 알람 이름은 `ubi-dev-<키>` 형식
-3. 도구 2개 추가: `query_cloudwatch_metrics`(GetMetricData), `query_cloudwatch_logs`(Logs Insights, 타임아웃 포함)
+3. CloudWatch 조회 도구를 Holmes에 붙인다 (지표: GetMetricData, 로그: Logs Insights, 타임아웃 포함). Holmes 기본 도구, MCP 서버, 직접 만든 읽기 전용 도구 중 무엇으로 붙일지는 이 단계 계획에서 정한다. AWS 읽기 키는 Holmes가 아니라 도구 쪽에만 둔다
 4. AWS 알람 1차 컨텍스트: 알람의 지표를 알람 전후 범위로 조회
 5. 메시지 링크는 CloudWatch 콘솔 또는 대시보드(`ubi-dev-pipeline`)로
 
@@ -341,9 +448,10 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
    - ansible-vault 비밀번호는 Jenkins Credentials로 주입한다
    - 배포 후 `/healthz` 확인, 실패하면 이전 이미지 태그로 롤백
    - 기존 terraform 파이프라인처럼 경로 필터(Included regions)로 해당 파일 변경에만 반응
-3. `/metrics` (Prometheus 형식): 수신 알람 수(경로별), 분석 성공·실패 수, Bedrock 호출 지연, 입력·출력 토큰 수, 도구 호출 수, Slack 전송 실패 수
+3. `/metrics` (Prometheus 형식): 수신 알람 수(경로별), 분석 성공·실패 수, Bedrock 호출 지연, 입력·출력 토큰 수, 도구 호출 수, Slack 전송 실패 수, Holmes 조사 지연, 비상용 분석 전환 수(사유별)
+   - Holmes·LiteLLM 이미지 갱신 방식(고정 태그를 사람이 올림, 또는 CD 포함)도 이 단계 계획에서 정한다
 4. `prometheus.yml.j2`에 `ai-analyzer:8000` 수집 job 추가 초안 (기존 loki job처럼 `*common_labels` 사용)
-5. 에이전트용 알람 규칙 초안 (`files/rules/`): `AIAnalyzerDown`(TargetDown과 중복되지 않게 검토), Bedrock 오류율 급증, 토큰 사용량 급증
+5. 에이전트용 알람 규칙 초안 (`files/rules/`): `AIAnalyzerDown`(TargetDown과 중복되지 않게 검토), Bedrock 오류율 급증, 토큰 사용량 급증, 비상용 분석 전환 급증(Holmes·LiteLLM 고장 신호)
 6. Grafana 대시보드 패널 초안 (에이전트 상태, 토큰 사용 추이)
 
 **완료 조건**
@@ -357,7 +465,11 @@ Claude Code는 이 단계의 **체크리스트와 필요한 IAM 정책 JSON, Sla
 ## 6. 아직 정하지 않은 것 (진행 중 결정)
 
 - 기본 경로에 넣을 중요 알람 목록 (온프렘 알람 규칙 29개, CloudWatch Alarm 13개 중)
-- 최종 사용 모델 (1차는 Amazon Nova 2 Lite로 진행. Claude Haiku 5.5는 계정에서 사용 가능해지면 나중에 시도해 비교)
-- 4.1 설정값과 4단계 감지 기준값의 최종값
+- ~~최종 사용 모델~~ → 정함 (2026-12-11): 조사는 Claude Haiku 4.5, 1단계 방식·비상용 분석은 Amazon Nova 2 Lite
+- 4.1 설정값, Holmes `max_steps`, 4단계 감지 기준값의 최종값
+- (2단계) LiteLLM·Holmes 설정 파일을 모니터링 VM에 전달하는 방법 (2-2에서 제안)
+- (2단계 이후) Holmes에 서버·클러스터 조회 도구(kubectl 등)를 줄지. 준다면 읽기 전용 권한 설계 필요
+- (2단계 이후) 비상용 분석도 LiteLLM을 거치게 할지 (지금은 Nova를 바로 호출)
+- (3단계) CloudWatch 조회 도구를 Holmes에 붙이는 방식
 - 시스템 프롬프트 최종 문구
 - 5단계 이미지 태그 파일 위치와 에이전트만 배포하는 Ansible 실행 방식
