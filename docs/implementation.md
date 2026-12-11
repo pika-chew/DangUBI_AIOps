@@ -320,7 +320,14 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 3. 요청·응답 본문을 로그나 DB에 남기지 않는 설정
 4. `config/masking.yaml`에 이메일 규칙 추가
 5. 테스트: hook 단위 테스트 (가짜 민감정보가 마스킹되는지, 오류 시 막는지)
-6. 설정 파일을 모니터링 VM에 전달하는 방법을 계획 단계에서 제안한다 (공식 이미지 + 파일 마운트, 또는 CI에서 이미지로 빌드)
+6. LiteLLM 전용 이미지 (`litellm/Dockerfile`): 버전을 고정한 공식 LiteLLM 이미지에 hook, 프록시 설정, `config/masking.yaml`을 넣는다. 에이전트와 **별도 이미지, 별도 컨테이너**다
+   - 왜: 마스킹 규칙을 에이전트(1단계 방식)와 LiteLLM이 같은 커밋에서 함께 가져가므로 두 경로의 규칙이 어긋나지 않는다. 공식 이미지에 파일을 마운트하는 방식은 infra 레포에 `masking.yaml` 사본이 생겨서 쓰지 않는다 (2026-12-11 결정)
+7. `Jenkinsfile`: 같은 파이프라인에서 이미지 2개를 다룬다 (Job을 새로 만들지 않음)
+   - PR·main: Test에 hook 테스트 포함
+   - main: 에이전트 이미지와 LiteLLM 이미지를 **매번 둘 다** 빌드하고 Trivy로 검사한 뒤, 같은 git sha 태그로 push한다 (`ghcr.io/pika-chew/dangubi-aiops`, `ghcr.io/pika-chew/dangubi-aiops-litellm`)
+   - Sync Infra: `ai_analyzer_image.yml`에 `ai_litellm_image`를 추가해 두 이미지 값을 한 커밋으로 기록한다
+   - Slack 결과 알림에 두 이미지를 모두 표시한다
+   - LiteLLM 이미지에서 Trivy CRITICAL이 나오면 base 이미지 버전 조정 또는 예외 처리를 그때 함께 정한다
 
 **완료 조건**
 - `pytest` 통과
@@ -329,7 +336,7 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 #### 2-3. Holmes 설정
 
 **에이전트 레포에 만들 것 (`holmes/`)**
-1. Holmes 설정 파일
+1. Holmes 설정 파일 (`holmes/`의 파일은 로컬 테스트용 원본이다. 운영용은 2-6에서 infra 템플릿으로 옮긴다)
    - 모델 주소 = LiteLLM 프록시. Holmes에는 AWS 키를 주지 않고 `AWS_EC2_METADATA_DISABLED=true`를 설정한다
    - Holmes에 들어 있는 Prometheus 도구와 Loki 도구만 켠다 (주소는 2.2의 서비스 이름)
    - 기본으로 켜지는 나머지 도구(bash, internet, connectivity_check, kubernetes/*, skills 등)는 모두 끈다
@@ -370,7 +377,8 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 3. env 파일 템플릿 (0600, `no_log: true`): LiteLLM에는 AWS 키와 마스터 키를 넣는다. Holmes에는 API 키와 LiteLLM 마스터 키만 넣는다. 에이전트에는 Holmes API 키를 추가한다
 4. `inventory/group_vars/monitoring/vars.yml`: `vault_` 변수 참조, `alloy_journal_containers`에 `holmes`, `litellm` 추가
 5. `vault.yml`에 추가할 **키 이름 목록만** 안내
-6. 설정 파일 전달 (2-2에서 정한 방식)
+6. LiteLLM은 2-2의 GHCR 이미지(`ai_litellm_image`)를 쓴다. 기존 GHCR 읽기 토큰으로 새 패키지를 받을 수 있는지 확인한다
+7. Holmes는 버전을 고정한 공식 이미지를 쓰고, 설정 파일은 Ansible 템플릿으로 렌더링한다 (`prometheus.yml.j2`와 같은 방식)
 
 **완료 조건**
 - `ansible-playbook playbooks/monitoring.yml --ask-vault-pass` 후 세 컨테이너가 뜨고, 기존 모니터링 컨테이너는 재시작되지 않는다
@@ -467,7 +475,7 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 - 기본 경로에 넣을 중요 알람 목록 (온프렘 알람 규칙 29개, CloudWatch Alarm 13개 중)
 - ~~최종 사용 모델~~ → 정함 (2026-12-11): 조사는 Claude Haiku 4.5, 1단계 방식·비상용 분석은 Amazon Nova 2 Lite
 - 4.1 설정값, Holmes `max_steps`, 4단계 감지 기준값의 최종값
-- (2단계) LiteLLM·Holmes 설정 파일을 모니터링 VM에 전달하는 방법 (2-2에서 제안)
+- ~~(2단계) LiteLLM 설정 전달 방법~~ → 정함 (2026-12-11): LiteLLM 전용 이미지를 같은 Jenkins 파이프라인에서 빌드 (2-2)
 - (2단계 이후) Holmes에 서버·클러스터 조회 도구(kubectl 등)를 줄지. 준다면 읽기 전용 권한 설계 필요
 - (2단계 이후) 비상용 분석도 LiteLLM을 거치게 할지 (지금은 Nova를 바로 호출)
 - (3단계) CloudWatch 조회 도구를 Holmes에 붙이는 방식
