@@ -369,8 +369,9 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 - `/api/chat`은 기본이 스트리밍이 아니다 (`stream` 기본값 false)
 - `max_steps` 기본값은 100이다. 비용·시간 상한으로 10을 쓴다
 - Prometheus 도구 `prometheus/metrics`: 도구는 모두 조회(규칙·메트릭 이름·라벨·시리즈 조회, instant·range 쿼리). 쿼리 시간 한도 설정 가능 (기본 20초, 최대 180초)
-- Loki 도구 `grafana/loki`: Grafana 없이 `api_url`로 Loki에 직접 붙을 수 있다. 단, 문서에 나온 도구는 `fetch_pod_logs`(K8s 파드 로그) 하나뿐이다. **K8s 밖의 로그(VM journal, 컨테이너 로그)를 조회할 수 있는지 실제로 확인해야 한다.** 안 되면 대안을 정해서 진행한다
-- 기본으로 켜지는 도구의 전체 목록은 문서에 없다. Holmes를 띄워 `GET /api/info?detail=full`로 확인한 뒤 하나씩 끈다 (끄는 형식: `toolsets: <이름>: enabled: false`)
+- Loki 도구 `grafana/loki`: Grafana 없이 `api_url`로 Loki에 직접 붙는다. 문서에는 `fetch_pod_logs`만 나오지만, 0.49.0 코드의 실제 도구는 LogQL 범용 조회 `grafana_loki_query`라서 VM journal, 컨테이너 로그도 조회할 수 있다 (기본 최근 7일, 최대 100줄. 실제 조회는 터널을 연 뒤 확인)
+- 기본으로 켜지는 도구(설정 없이 띄워 `GET /api/info?detail=full`로 확인): `bash`, `internet`, `connectivity_check`, `skills`, `kubernetes/logs`, `core_investigation`. 앞의 5개와 Holmes 기본 켜기 목록에 있는 `kubernetes/core`, `robusta`는 `enabled: false`로 끈다. `core_investigation`(TodoWrite)은 메모리 안의 조사 할 일 목록 도구라 켜 둔다
+- 적용 결과: 켜진 도구는 `prometheus/metrics`, `grafana/loki`, `core_investigation` 3개뿐이다
 
 **완료 조건**
 - 로컬에서 SSH 터널로 실제 Prometheus·Loki에 붙인 Holmes가, 과거 알람 1건을 조사해 JSON 답을 낸다
