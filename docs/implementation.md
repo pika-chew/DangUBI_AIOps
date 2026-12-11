@@ -145,7 +145,6 @@ Holmes 쪽 한도는 `holmes/` 설정 파일에 둔다 (환경 변수가 아님)
 - 패턴은 `config/` 아래 설정 파일로 관리해 추가할 수 있게 한다. 마스킹 동작은 단위 테스트로 확인한다.
 - (2단계) Holmes 경로는 Holmes가 Bedrock을 직접 부르지 않고 **LiteLLM 프록시를 거친다.** 프록시의 마스킹 hook이 같은 `config/masking.yaml`로 모든 요청(도구 결과 포함)을 마스킹하고, 마스킹 중 오류가 나면 요청을 보내지 않고 막는다.
 - (2단계) Holmes 컨테이너에는 AWS 키를 주지 않는다. AWS 키는 LiteLLM에만 둔다. 그래서 Holmes가 프록시를 건너뛰고 Bedrock을 부를 수 없다 (`AWS_EC2_METADATA_DISABLED=true`도 함께 설정).
-- 현재 `config/masking.yaml`에는 이메일 규칙이 없다. 2-2에서 추가한다.
 
 ### 4.3 AI 채널 메시지 형식
 
@@ -311,7 +310,8 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
   - 제출 전에는 Converse 호출 시 `ResourceNotFoundException: Model use case details have not been submitted for this account`가 난다. 제출 후 반영까지 최대 15분 걸린다
 - [x] 0단계 IAM 사용자(`ubi-aiops`)의 인라인 정책 `ubi-aiops-bedrock-invoke`에 Haiku 4.5 문장 3개 추가 (기존 Nova 문장 3개 유지). 구조는 `docs/stage0-setup.md` 2번 정책과 같고, ARN의 모델 ID만 `anthropic.claude-haiku-4-5-20251001-v1:0`(프로파일은 `global.` 접두어)로 바꾼다
   - 별도 IAM 사용자를 만들지 않고 키를 하나로 쓴다 (2026-12-11 결정). 그래서 에이전트 키로도 Haiku를 호출할 수 있다. "Haiku는 LiteLLM을 거쳐서만 호출한다"는 권한이 아니라 Holmes에 키를 주지 않는 것과 에이전트 코드가 Haiku를 부르지 않는 것으로 지킨다
-  - Converse API도 권한은 `bedrock:InvokeModel`로 검사한다. LiteLLM이나 Holmes가 스트리밍(`ConverseStream`)을 쓰면 `bedrock:InvokeModelWithResponseStream`이 추가로 필요하다 (2-2에서 확인)
+  - Converse API도 권한은 `bedrock:InvokeModel`로 검사한다. LiteLLM이나 Holmes가 스트리밍(`ConverseStream`)을 쓰면 `bedrock:InvokeModelWithResponseStream`이 추가로 필요하다
+  - 2-2 확인 결과: LiteLLM은 일반 요청을 `/converse`, `stream=true` 요청만 `/converse-stream`으로 보낸다. Holmes `/api/chat`의 기본값은 스트리밍이 아니므로 지금 권한으로 충분하다 (2-3에서 실제 호출로 다시 확인)
 
 **완료 조건:** 모니터링 VM에서 AWS CLI로 Haiku 4.5 Converse 호출 1회 성공
 
@@ -339,8 +339,16 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
    - LiteLLM 이미지에서 Trivy CRITICAL이 나오면 base 이미지 버전 조정 또는 예외 처리를 그때 함께 정한다
 
 **완료 조건**
-- `pytest` 통과
-- 로컬에서 프록시를 띄워 가짜 민감정보가 든 요청을 보내면, Bedrock으로 나가는 요청에 원문이 0건이다
+- [x] `pytest` 통과
+- [x] 로컬에서 프록시를 띄워 가짜 민감정보가 든 요청을 보내면, Bedrock으로 나가는 요청에 원문이 0건이다
+
+**결과:** 2026-12-11 완료 (PR #2)
+- `pytest` 256개 통과 (hook 테스트 14개 포함)
+- 로컬 프록시(개인 계정 키)로 가짜 민감정보 7종을 보냄 → Bedrock 요청 본문과 프록시 로그에 원문 0건
+- 마스터 키 없이 호출하면 401, 채팅이 아닌 요청(임베딩)은 차단되고 Bedrock 호출 0건
+- main 빌드 성공: GHCR에 이미지 2개, infra `ai_analyzer_image.yml`에 `ai_analyzer_image`·`ai_litellm_image` 반영. 바뀐 쪽만 빌드하는 판단은 커밋별로 시뮬레이션해서 확인 (문서만 → 둘 다 유지, 마스킹 규칙 → 둘 다 빌드, 프록시만 → LiteLLM만)
+- 모니터링 VM 배포(playbook 적용)는 하지 않았다. Holmes까지 붙인 뒤 2-6에서 한 번에 한다
+- 트러블슈팅: Gitleaks가 README 예시의 curl 인증 헤더를 시크릿으로 오탐 → README는 환경 변수 방식으로 바꾸고, 이전 커밋 위치는 `.gitleaksignore`에 사유와 함께 예외 등록
 
 #### 2-3. Holmes 설정
 
@@ -351,11 +359,24 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
    - 기본으로 켜지는 나머지 도구(bash, internet, connectivity_check, kubernetes/*, skills 등)는 모두 끈다
    - `max_steps` 한도, API 키(`HOLMES_API_KEY`)
 2. 조사 지시문: 알람 내용, 우리 환경 설명(`prompts/environment.md`), 런북, 4.3 형식의 JSON 답 형식, 쓰기 명령 금지
-3. 계획 단계에서 공식 문서로 확인할 것: 이미지 이름과 태그(고정), 서버 포트, 정확한 도구 이름과 설정 키, 켠 도구가 읽기 조회만 하는지, 조회 기간과 결과 크기 한도를 걸 수 있는지
+3. 로컬 실행용 compose와 테스트 스크립트: LiteLLM(2-2 이미지) + Holmes(공식 이미지). Holmes 포트는 `127.0.0.1`에만 연다. Prometheus·Loki는 SSH 터널(`ssh -N -L 9090:localhost:9090 -L 3100:localhost:3100 ...`)로 붙고, 컨테이너에서는 `host.docker.internal`로 접근한다
+
+**공식 문서·이미지로 확인한 것 (2026-12-11, HolmesGPT 0.49.0)**
+- 이미지: `us-central1-docker.pkg.dev/genuine-flight-317411/devel/holmes:0.49.0` (공식 compose가 쓰는 이미지, 태그 존재 확인). 기본 진입점은 CLI라서 서버는 `python -u server.py`로 실행한다
+- 포트 5050, 상태 확인 `GET /healthz`. 조사 요청은 `POST /api/chat` (보냄: `ask`, `additional_system_prompt`, `response_format` / 받음: `analysis`, `tool_calls`, `metadata`)
+- `HOLMES_API_KEY`를 설정하면 `/healthz`·`/readyz` 외 모든 요청에 `X-API-Key` 헤더가 필요하다 (없으면 401)
+- 모델 연결: `OPENAI_API_BASE`(LiteLLM 주소), `OPENAI_API_KEY`(LiteLLM 마스터 키), 모델 이름 `openai/haiku`
+- `/api/chat`은 기본이 스트리밍이 아니다 (`stream` 기본값 false)
+- `max_steps` 기본값은 100이다. 비용·시간 상한으로 10을 쓴다
+- Prometheus 도구 `prometheus/metrics`: 도구는 모두 조회(규칙·메트릭 이름·라벨·시리즈 조회, instant·range 쿼리). 쿼리 시간 한도 설정 가능 (기본 20초, 최대 180초)
+- Loki 도구 `grafana/loki`: Grafana 없이 `api_url`로 Loki에 직접 붙을 수 있다. 단, 문서에 나온 도구는 `fetch_pod_logs`(K8s 파드 로그) 하나뿐이다. **K8s 밖의 로그(VM journal, 컨테이너 로그)를 조회할 수 있는지 실제로 확인해야 한다.** 안 되면 대안을 정해서 진행한다
+- 기본으로 켜지는 도구의 전체 목록은 문서에 없다. Holmes를 띄워 `GET /api/info?detail=full`로 확인한 뒤 하나씩 끈다 (끄는 형식: `toolsets: <이름>: enabled: false`)
 
 **완료 조건**
 - 로컬에서 SSH 터널로 실제 Prometheus·Loki에 붙인 Holmes가, 과거 알람 1건을 조사해 JSON 답을 낸다
-- 조사 중 호출된 도구가 켠 도구뿐이다 (Holmes 로그로 확인)
+- 조사 중 호출된 도구가 켠 도구뿐이다 (응답의 `tool_calls`와 Holmes 로그로 확인)
+- LiteLLM 로그에 `masking_done`이 남고, Bedrock 요청이 `/converse`로 나간다 (스트리밍이면 IAM 권한 추가)
+- Holmes 컨테이너 환경 변수에 AWS 키가 없다
 
 #### 2-4. 에이전트 수정
 
