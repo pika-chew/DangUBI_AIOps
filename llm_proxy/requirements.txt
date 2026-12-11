@@ -1,0 +1,4 @@
+# LiteLLM 프록시 이미지에 설치하는 패키지 (지시서 2-2). 에이전트 requirements.txt와 따로 둔다.
+# 버전을 고정해 로컬·CI·이미지에서 같은 결과가 나오게 한다. PoC(2026-12-11)에서 확인한 버전이다
+# [proxy]: 프록시 서버(FastAPI, uvicorn 등)를 함께 설치한다
+litellm[proxy]==1.113.2
