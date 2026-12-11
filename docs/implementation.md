@@ -307,10 +307,15 @@ Alertmanager → ai-analyzer ─(ANALYSIS_MODE=holmes)→ holmes ─ 조회(읽�
 
 Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 
-- [ ] 프로젝트 계정에서 Anthropic 모델 사용 목적 양식(use case) 제출
-- [ ] 0단계 IAM 사용자에 Haiku 4.5 global inference profile ARN과, 그 프로필이 가리키는 foundation model ARN에 대한 `bedrock:InvokeModel` 추가 (기존 Nova 권한 유지)
+- [x] 프로젝트 계정에서 Anthropic 모델 사용 목적 양식(use case) 제출
+  - 제출 전에는 Converse 호출 시 `ResourceNotFoundException: Model use case details have not been submitted for this account`가 난다. 제출 후 반영까지 최대 15분 걸린다
+- [x] 0단계 IAM 사용자(`ubi-aiops`)의 인라인 정책 `ubi-aiops-bedrock-invoke`에 Haiku 4.5 문장 3개 추가 (기존 Nova 문장 3개 유지). 구조는 `docs/stage0-setup.md` 2번 정책과 같고, ARN의 모델 ID만 `anthropic.claude-haiku-4-5-20251001-v1:0`(프로파일은 `global.` 접두어)로 바꾼다
+  - 별도 IAM 사용자를 만들지 않고 키를 하나로 쓴다 (2026-12-11 결정). 그래서 에이전트 키로도 Haiku를 호출할 수 있다. "Haiku는 LiteLLM을 거쳐서만 호출한다"는 권한이 아니라 Holmes에 키를 주지 않는 것과 에이전트 코드가 Haiku를 부르지 않는 것으로 지킨다
+  - Converse API도 권한은 `bedrock:InvokeModel`로 검사한다. LiteLLM이나 Holmes가 스트리밍(`ConverseStream`)을 쓰면 `bedrock:InvokeModelWithResponseStream`이 추가로 필요하다 (2-2에서 확인)
 
 **완료 조건:** 모니터링 VM에서 AWS CLI로 Haiku 4.5 Converse 호출 1회 성공
+
+**결과:** 2026-12-11 완료. 모니터링 VM에서 `global.anthropic.claude-haiku-4-5-20251001-v1:0` Converse 호출 성공 (입력 23, 출력 79 토큰, 지연 900ms)
 
 #### 2-2. LiteLLM 마스킹 프록시
 
