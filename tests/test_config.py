@@ -107,3 +107,43 @@ def test_env_file_is_read(monkeypatch, tmp_path):
 
     assert settings.slack_channel_id == "C0FILE"
     assert settings.context_minutes == 5
+
+
+def test_analysis_mode_defaults_to_basic(required_env):
+    # Holmes 배포(2-6) 전에 이미지가 올라가도 동작이 바뀌지 않아야 한다
+    settings = get_settings()
+
+    assert settings.analysis_mode == "basic"
+    assert settings.holmes_url == "http://holmes:5050"
+    assert settings.holmes_timeout_seconds == 180
+    assert settings.holmes_api_key is None
+
+
+def test_holmes_mode_needs_api_key(required_env, monkeypatch):
+    monkeypatch.setenv("ANALYSIS_MODE", "holmes")
+    monkeypatch.setenv("HOLMES_API_KEY", "")  # 비워 두면 없는 것과 같다
+
+    with pytest.raises(SettingsError) as exc_info:
+        get_settings()
+
+    assert "HOLMES_API_KEY" in str(exc_info.value)
+
+
+def test_holmes_mode_with_api_key(required_env, monkeypatch):
+    monkeypatch.setenv("ANALYSIS_MODE", "holmes")
+    monkeypatch.setenv("HOLMES_API_KEY", "test-holmes-key")
+
+    settings = get_settings()
+
+    assert settings.analysis_mode == "holmes"
+    assert settings.holmes_api_key.get_secret_value() == "test-holmes-key"
+    assert "test-holmes-key" not in repr(settings)
+
+
+def test_unknown_analysis_mode_fails_at_startup(required_env, monkeypatch):
+    monkeypatch.setenv("ANALYSIS_MODE", "agent")
+
+    with pytest.raises(SettingsError) as exc_info:
+        get_settings()
+
+    assert "analysis_mode(literal_error)" in str(exc_info.value)

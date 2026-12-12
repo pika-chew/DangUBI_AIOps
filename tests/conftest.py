@@ -23,6 +23,10 @@ SETTING_KEYS = [
     "DEDUP_WINDOW_MINUTES",
     "DATA_DIR",
     "LOG_LEVEL",
+    "ANALYSIS_MODE",
+    "HOLMES_URL",
+    "HOLMES_TIMEOUT_SECONDS",
+    "HOLMES_API_KEY",
     # 테스트가 개발자 PC의 실제 AWS 자격 증명으로 Bedrock을 부르는 일이 없게 한다
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",

@@ -127,16 +127,18 @@ DangUBI_AIOps/
 | `DEDUP_WINDOW_MINUTES` | 30 | 같은 알람을 다시 분석하지 않을 시간 |
 | `BEDROCK_MAX_TOKENS` | 1500 | 응답 최대 토큰 |
 | `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변. 값이 비어 있으면 요청에 넣지 않는다 (Claude Haiku 5.5는 기본값이 아닌 temperature를 거부하므로, 모델 교체 시 비워 둔다) |
-| `ANALYSIS_MODE` | `holmes` | (2단계) `holmes`: Holmes 조사, 실패 시 1단계 방식 / `basic`: 1단계 방식만 (비교·긴급 전환용) |
-| `HOLMES_URL` | `http://holmes:<포트>` | (2단계) Holmes 서버 주소 |
+| `ANALYSIS_MODE` | `basic` | (2단계) `holmes`: Holmes 조사, 실패 시 1단계 방식 / `basic`: 1단계 방식만 (비교·긴급 전환용). 코드 기본값은 `basic`이고 운영은 2-6에서 infra env 파일로 `holmes`를 켠다 (Holmes 배포 전에 이미지가 올라가도 동작이 바뀌지 않게, 2026-12-12 결정) |
+| `HOLMES_URL` | `http://holmes:5050` | (2단계) Holmes 서버 주소 |
 | `HOLMES_TIMEOUT_SECONDS` | 180 | (2단계) Holmes 조사 1회 최대 시간. 넘으면 1단계 방식으로 전환 |
+| `HOLMES_API_KEY` | (시크릿) | (2단계) Holmes 서버의 API 키와 같은 값. `ANALYSIS_MODE=holmes`일 때만 필수 (없으면 시작 실패) |
 
 Holmes 쪽 한도는 `holmes/` 설정 파일에 둔다 (환경 변수가 아님).
 
 | 설정 | 임시값 | 의미 |
 | --- | --- | --- |
 | `max_steps` | 10 | (2단계) Holmes 조사 1회의 최대 단계(모델 호출) 수 |
-| 도구 조회 기간·결과 크기 한도 | 미정 | Holmes 기본 도구에서 걸 수 있는지 2-3에서 확인한다 |
+| Prometheus 쿼리 시간 한도 | 기본 20초, 최대 60초 | (2단계) `query_timeout_seconds_default`/`_hard_max` (2-3에서 확인) |
+| Loki 조회 | 시간 한도 20초, 기본 최근 7일·최대 100줄 | (2단계) `timeout_seconds`. 기간·줄 수 기본값은 Holmes 코드 값이고 모델이 바꿀 수 있다 (2-3에서 확인) |
 
 ### 4.2 마스킹
 

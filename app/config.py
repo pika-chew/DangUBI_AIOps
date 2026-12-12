@@ -6,6 +6,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -42,6 +43,17 @@ class Settings(BaseSettings):
     loki_url: str = "http://loki:3100"
     grafana_external_url: str
 
+    # ===== 분석 방식 (2단계, 지시서 4.1) =====
+    # holmes: Holmes 조사, 실패하면 1단계 방식(basic)으로 전환 / basic: 1단계 방식만
+    # 기본값을 basic으로 둔 이유: Holmes가 배포되기 전(2-6)에 이 이미지가 VM에 올라가도 동작이 바뀌지 않게 한다.
+    # 운영에서는 infra env 파일이 holmes로 켠다
+    analysis_mode: Literal["holmes", "basic"] = "basic"
+    holmes_url: str = "http://holmes:5050"
+    # Holmes 조사 1회 최대 시간. 넘으면 1단계 방식으로 전환한다 (로컬 시험에서는 20초 안팎)
+    holmes_timeout_seconds: int = Field(default=180, gt=0)
+    # Holmes 서버의 HOLMES_API_KEY와 같은 값. holmes 모드에서만 필요하다
+    holmes_api_key: SecretStr | None = None
+
     # ===== 동작 설정 (지시서 4.1) =====
     context_minutes: int = Field(default=10, gt=0)
     log_max_lines: int = Field(default=100, gt=0)
@@ -57,7 +69,9 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
-    @field_validator("bedrock_temperature", "aws_access_key_id", "aws_secret_access_key", mode="before")
+    @field_validator(
+        "bedrock_temperature", "aws_access_key_id", "aws_secret_access_key", "holmes_api_key", mode="before"
+    )
     @classmethod
     def empty_to_none(cls, value):
         # 환경 변수를 비워 두면(BEDROCK_TEMPERATURE=) 빈 문자열이 들어오므로 "설정 안 함"으로 바꾼다
@@ -70,6 +84,13 @@ class Settings(BaseSettings):
         # 하나만 있으면 boto3가 다른 곳의 키와 섞어 쓰거나 실패한다. 설정 실수이므로 시작할 때 막는다
         if (self.aws_access_key_id is None) != (self.aws_secret_access_key is None):
             raise ValueError("AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY는 둘 다 넣거나 둘 다 비워야 함")
+        return self
+
+    @model_validator(mode="after")
+    def holmes_mode_needs_api_key(self):
+        # 키 없이 켜면 알람마다 Holmes가 401로 거절해 늘 1단계 방식으로 전환된다. 설정 실수이므로 시작할 때 막는다
+        if self.analysis_mode == "holmes" and self.holmes_api_key is None:
+            raise ValueError("ANALYSIS_MODE=holmes에는 HOLMES_API_KEY가 필요함")
         return self
 
 
