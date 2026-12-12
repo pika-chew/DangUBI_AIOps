@@ -3,6 +3,7 @@ import pytest
 from app.bedrock import get_bedrock_client, get_system_prompt
 from app.config import get_settings
 from app.dedup import get_dedup_store
+from app.holmes_client import get_holmes_client, get_holmes_prompt
 from app.masking import get_masker
 from app.slack import get_slack_client
 
@@ -42,7 +43,16 @@ def isolated_env(monkeypatch, tmp_path):
     # .env를 찾지 못하도록 작업 폴더를 빈 임시 폴더로 옮긴다
     monkeypatch.chdir(tmp_path)
     # 중복 방지 DB는 테스트마다 새 임시 폴더에 만든다 (이전 테스트의 기록이 남지 않게)
-    caches = (get_settings, get_masker, get_system_prompt, get_bedrock_client, get_dedup_store, get_slack_client)
+    caches = (
+        get_settings,
+        get_masker,
+        get_system_prompt,
+        get_bedrock_client,
+        get_dedup_store,
+        get_slack_client,
+        get_holmes_prompt,
+        get_holmes_client,
+    )
     for cached in caches:
         cached.cache_clear()
     yield
