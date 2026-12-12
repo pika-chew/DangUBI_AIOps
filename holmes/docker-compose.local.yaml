@@ -1,0 +1,51 @@
+# 2단계 로컬 테스트용: LiteLLM 마스킹 프록시 + HolmesGPT
+# 운영 배포는 infra 레포의 monitoring 역할에서 한다 (2-6). 이 파일은 로컬 확인용이다.
+#
+# 실행 전에 할 것 (README "Holmes 로컬 테스트" 참고)
+#   1) 모니터링 VM으로 SSH 터널: 내 PC의 9090(Prometheus), 3100(Loki)
+#   2) PowerShell 환경 변수: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, LITELLM_MASTER_KEY, HOLMES_API_KEY
+#      (값은 파일에 적지 않는다. 아래에서는 이름만 넘긴다)
+#
+# 실행: docker compose -f holmes/docker-compose.local.yaml up --build
+
+name: dangubi-holmes-local
+
+services:
+  litellm:
+    # 2-2에서 만든 LiteLLM 마스킹 프록시 이미지. 마스킹 코드·규칙을 함께 넣으므로 레포 루트에서 빌드한다
+    build:
+      context: ..
+      dockerfile: llm_proxy/Dockerfile
+    image: dangubi-aiops-litellm:local
+    environment:
+      # AWS 키는 LiteLLM에만 준다 (값 없이 이름만 = PowerShell 환경 변수를 그대로 넘김)
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - LITELLM_MASTER_KEY
+    # 내 PC에서 직접 확인할 일이 있을 때만 쓰도록 127.0.0.1에만 연다
+    ports:
+      - "127.0.0.1:4000:4000"
+
+  holmes:
+    image: us-central1-docker.pkg.dev/genuine-flight-317411/devel/holmes:0.49.0
+    # 이미지 기본 진입점은 CLI라서 HTTP 서버를 직접 실행한다
+    entrypoint: ["python", "-u", "server.py"]
+    depends_on:
+      litellm:
+        condition: service_healthy
+    environment:
+      # 모델 호출은 LiteLLM으로만 간다. 키는 LiteLLM 마스터 키다
+      - OPENAI_API_BASE=http://litellm:4000
+      - OPENAI_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY를 먼저 설정하세요}
+      # Holmes API를 부를 때 필요한 키 (X-API-Key 헤더)
+      - HOLMES_API_KEY=${HOLMES_API_KEY:?HOLMES_API_KEY를 먼저 설정하세요}
+      - HOLMES_CONFIGPATH_DIR=/etc/holmes
+      # Holmes에는 AWS 키를 주지 않는다. 메타데이터 서버로 키를 찾는 것도 막는다
+      - AWS_EC2_METADATA_DISABLED=true
+    volumes:
+      - ./config.yaml:/etc/holmes/config.yaml:ro
+    # 컨테이너 안에서 내 PC의 SSH 터널(9090, 3100)에 닿게 한다
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:5050:5050"

@@ -26,10 +26,11 @@ Alertmanager ──POST /webhook──▶ ai-analyzer (응답은 바로 200, 분
 | --- | --- |
 | `app/` | FastAPI 앱과 분석 파이프라인 (`main.py` → `pipeline.py`) |
 | `app/context/` | Prometheus·Loki·런북 조회 |
-| `prompts/` | 시스템 프롬프트(`system.md`)와 인프라 환경 설명(`environment.md`) |
+| `prompts/` | 시스템 프롬프트(`system.md`), 인프라 환경 설명(`environment.md`), (2단계) Holmes 조사 지시문(`holmes_investigation.md`) |
 | `runbooks/` | 알람별 런북. 없으면 `_default.md` |
 | `config/` | Loki 라벨 매핑, 마스킹 규칙, uvicorn 로그 설정 |
 | `llm_proxy/` | (2단계) LiteLLM 마스킹 프록시: hook, 프록시 설정, 이미지 |
+| `holmes/` | (2단계) Holmes 설정 원본, 로컬 테스트용 compose와 조사 요청 스크립트 |
 | `examples/` | 테스트용 가짜 알람 |
 | `tests/` | pytest. 외부 서비스는 모두 모의 객체 |
 
@@ -122,6 +123,64 @@ curl.exe http://127.0.0.1:4000/v1/chat/completions -H "Content-Type: application
 - 채팅 요청만 받는다. 그 밖의 요청(임베딩 등)과 마스킹 중 오류가 난 요청은 Bedrock으로 보내지 않고 오류를 돌려준다.
 - 로그에는 가린 개수만 남고 요청·응답 본문은 남지 않는다 (`turn_off_message_logging`).
 - 스트리밍 요청(`"stream": true`)은 Bedrock `ConverseStream`으로 나간다. 이때 IAM에 `bedrock:InvokeModelWithResponseStream`이 필요하다 (지시서 2-1).
+
+## Holmes 로컬 테스트 (2단계)
+
+내 PC에서 LiteLLM + Holmes를 띄우고, SSH 터널로 **실제** Prometheus·Loki를 조회해 알람 1건을 조사시킨다.
+데이터를 복사하지 않고 조회만 한다. Holmes에 켜진 도구는 Prometheus·Loki 조회뿐이다 ([holmes/config.yaml](holmes/config.yaml)).
+
+**1. SSH 터널** (PowerShell 창 하나에 띄워 둔다. 창을 닫으면 끊긴다)
+
+```powershell
+ssh -N -L 9090:localhost:9090 -L 3100:localhost:3100 <사용자>@<모니터링 VM 주소>
+```
+
+모니터링 VM에 다른 서버를 거쳐 들어가야 하면, 거치는 서버까지만 SSH로 붙고 VM 주소로 전달한다.
+거치는 서버에서 VM의 9090·3100에 닿아야 한다 (보안 그룹 허용 필요).
+
+```powershell
+ssh -N -L 9090:<모니터링 VM 주소>:9090 -L 3100:<모니터링 VM 주소>:3100 <사용자>@<거치는 서버>
+```
+
+`-N`이라 비밀번호 입력 후 아무것도 출력하지 않고 멈춘 것처럼 보이는 것이 정상이다.
+`curl.exe -s http://localhost:9090/-/healthy`와 `curl.exe -s http://localhost:3100/ready`가 응답하면 된다.
+
+**2. 실행** (다른 PowerShell 창. 키는 화면에 찍지 않고 환경 변수로만 넘긴다)
+
+```powershell
+$env:AWS_ACCESS_KEY_ID = Read-Host "AWS 액세스 키 ID"
+$env:AWS_SECRET_ACCESS_KEY = Read-Host "AWS 시크릿 키"
+$env:LITELLM_MASTER_KEY = Read-Host "로컬 확인용 LiteLLM 마스터 키 (아무 값)"
+$env:HOLMES_API_KEY = Read-Host "로컬 확인용 Holmes API 키 (아무 값)"
+
+docker compose -f holmes/docker-compose.local.yaml up -d --build
+```
+
+- AWS 키는 LiteLLM 컨테이너에만 들어간다. Holmes에는 AWS 키가 없다.
+- 두 컨테이너 모두 `127.0.0.1`에만 열린다.
+- 위 환경 변수가 없으면 compose 명령(`logs`, `down` 포함)이 멈춘다. 같은 창에서 실행하거나, 컨테이너 로그는 `docker logs dangubi-holmes-local-holmes-1`로 본다.
+
+**3. 확인**
+
+```powershell
+# 켜진 도구: prometheus/metrics, grafana/loki가 enabled, core_investigation(조사 할 일 메모)만 있어야 한다
+curl.exe -s -H "X-API-Key: $env:HOLMES_API_KEY" "http://127.0.0.1:5050/api/info?detail=full"
+
+# 알람 1건 조사 (실제 Bedrock 유료 호출). 과거 알람으로 하려면 examples/alert-firing.json을 복사해
+# 라벨과 startsAt을 실제 알람 값으로 바꾼다
+.venv\Scripts\python.exe holmes/ask_local.py examples/alert-firing.json
+
+# LiteLLM 로그: Bedrock 호출마다 masking_done이 1줄씩 (성공한 요청의 Bedrock 주소는 로그에 남지 않는다)
+docker logs dangubi-holmes-local-litellm-1 2>&1 | Select-String "masking_done"
+
+# Holmes 컨테이너에 AWS 키가 없는지 (AWS_EC2_METADATA_DISABLED만 나와야 한다)
+docker exec dangubi-holmes-local-holmes-1 env | Select-String "^AWS_"
+
+docker compose -f holmes/docker-compose.local.yaml down
+```
+
+`ask_local.py`는 2-4에서 에이전트가 보낼 것과 같은 모양(지시문 + 환경 설명 + 알람 + 런북)으로 보내고,
+답을 1단계와 같은 검사(`parse_analysis`)로 확인한 뒤 호출된 도구, 소요 시간, 사용량(`metadata`)을 출력한다.
 
 ## CI/CD (Jenkins)
 

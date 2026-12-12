@@ -376,10 +376,19 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 - 적용 결과: 켜진 도구는 `prometheus/metrics`, `grafana/loki`, `core_investigation` 3개뿐이다
 
 **완료 조건**
-- 로컬에서 SSH 터널로 실제 Prometheus·Loki에 붙인 Holmes가, 과거 알람 1건을 조사해 JSON 답을 낸다
-- 조사 중 호출된 도구가 켠 도구뿐이다 (응답의 `tool_calls`와 Holmes 로그로 확인)
-- LiteLLM 로그에 `masking_done`이 남고, Bedrock 요청이 `/converse`로 나간다 (스트리밍이면 IAM 권한 추가)
-- Holmes 컨테이너 환경 변수에 AWS 키가 없다
+- [x] 로컬에서 SSH 터널로 실제 Prometheus·Loki에 붙인 Holmes가, 과거 알람 1건을 조사해 JSON 답을 낸다
+- [x] 조사 중 호출된 도구가 켠 도구뿐이다 (응답의 `tool_calls`와 Holmes 로그로 확인)
+- [x] LiteLLM 로그에 `masking_done`이 남고, Bedrock 요청이 `/converse`로 나간다 (스트리밍이면 IAM 권한 추가)
+- [x] Holmes 컨테이너 환경 변수에 AWS 키가 없다
+
+**결과:** 2026-12-12 완료 (로컬, 개인 계정 키)
+- 대상: 2026-12-10 `KubePodCrashLooping` (`dangubi/sync-*`, 컨테이너 `dangubi-sync`). Loki에 `load config: VAULT_ADDR: required`가 반복되는 알람
+- 원인을 맞힘: "VAULT_ADDR 환경 변수가 없어 시작 시 설정 로드 실패 → 반복 재시작", confidence 높음. 근거에 실제 로그 문구와 재시작 횟수(3→4→5)를 인용했다
+- 20.5초, 도구 8회(규칙 조회, range·instant 쿼리, 메트릭 이름 조회, Loki 조회 2회). 켠 도구 외 호출 없음
+- Bedrock 호출 4회, 입력 약 70K(그중 캐시 약 50K)·출력 약 2K 토큰, Holmes 추정 비용 약 $0.04/건. 프롬프트 캐싱은 따로 설정하지 않았는데 적용되어 있었다
+- `parse_analysis` 통과, 명령어 3개 모두 읽기 전용 검사 통과
+- Bedrock 요청 경로: 가짜 키 실험에서 오류 메시지의 주소가 `/converse`였다 (Holmes `/api/chat`은 스트리밍이 아님). IAM 권한 추가 불필요. 성공한 요청은 LiteLLM 로그에 Bedrock 주소가 남지 않는다
+- 남은 점: 답 앞에 설명 문장과 ```json 블록이 붙는다 (지시문은 "JSON만"). 검사기가 JSON을 꺼내므로 동작에는 문제없다. 2-4에서 `response_format` 사용 여부를 정한다
 
 #### 2-4. 에이전트 수정
 
