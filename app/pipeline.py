@@ -160,7 +160,6 @@ def _notify(group_key: str, alerts: list[Alert], outcome: AnalysisOutcome) -> tu
             outcome.analysis,
             outcome.error,
             outcome.bedrock,
-            settings.grafana_external_url,
             holmes=outcome.holmes,
             fallback_reason=outcome.fallback_reason,
         )

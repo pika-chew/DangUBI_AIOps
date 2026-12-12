@@ -1,6 +1,7 @@
 """분석 결과를 AI 알람 채널에 올린다 (지시서 4.3).
 
 메시지 형식은 코드가 만들고, 모델은 내용(원인·근거·명령어)만 채운다.
+결론(원인 후보)을 먼저 두고, 섹션은 인용(>)의 세로 막대로 묶고, 부가 정보(모델·토큰)는 하단에 작게 둔다.
 분석에 실패해도 메시지를 버리지 않고 알람 요약과 "AI 분석 실패(사유)"를 올린다.
 
 Bot Token으로 Slack Web API(chat.postMessage)를 부른다. 반복 알람 때 chat.update로
@@ -27,6 +28,8 @@ MAX_TEXT_CHARS = 30_000
 TARGET_LABELS = ("instance", "node", "pod", "container", "job")
 # 4단계(보조 경로)가 생기기 전까지는 모두 기본 경로(Alertmanager 알람)다
 ROUTE_DEFAULT = "기본 경로"
+# 심각도 표시 (알람 라벨 severity). 목록에 없는 값은 흰 원
+SEVERITY_ICONS = {"critical": "🔴", "warning": "🟠", "info": "🔵"}
 # 하단의 "Holmes 실패(사유)"에 넣을 사유 최대 길이 (긴 오류 문구로 하단이 길어지지 않게)
 MAX_FALLBACK_REASON_CHARS = 60
 
@@ -50,7 +53,6 @@ def build_message(
     analysis: Analysis | None,
     error: str | None,
     bedrock: BedrockResult | None,
-    grafana_url: str,
     holmes: HolmesResult | None = None,
     fallback_reason: str | None = None,
 ) -> str:
@@ -61,11 +63,9 @@ def build_message(
         lines += _analysis_body(analysis)
     else:
         lines += _failure_body(alerts, error)
-    lines.append("")
-    lines.append(f"링크: <{grafana_url}|Grafana>")
     footer = _footer(bedrock, holmes, fallback_reason)
     if footer:
-        lines.append(f"_{footer}_")
+        lines += ["", f"_{footer}_"]
     return "\n".join(lines)[:MAX_TEXT_CHARS]
 
 
@@ -128,23 +128,26 @@ def _header(alerts: list[Alert]) -> list[str]:
         target = f"{target} 외 {len(alerts) - 1}건"
     started = first.starts_at.astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
     severity = first.labels.get("severity", "-")
+    icon = SEVERITY_ICONS.get(severity, "⚪")
     return [
-        f"*[AI 분석] {_escape(first.name)} · {_escape(target)}*",
-        f"선별: {ROUTE_DEFAULT} | 발생: {started} | 심각도: {_escape(severity)}",
+        f"{icon} *[AI 분석] {_escape(first.name)} · {_escape(target)}*",
+        f"발생 {started} · 심각도 {_escape(severity)} · 선별 {ROUTE_DEFAULT}",
     ]
 
 
 def _analysis_body(analysis: Analysis) -> list[str]:
-    lines = [f"*원인 후보* (확신도: {analysis.confidence})", _escape(analysis.cause)]
+    sections = [[f"*원인 후보* · 확신도 {analysis.confidence}", _escape(analysis.cause)]]
     if analysis.evidence:
-        lines += ["", "*근거*", *(f"• {_escape(item)}" for item in analysis.evidence)]
+        sections.append(["*근거*", *(f"• {_escape(item)}" for item in analysis.evidence)])
     if analysis.commands:
-        lines += ["", "*확인 명령어*"]
-        # 설명이 "확인합니다."처럼 끝나면 "확인합니다.: 명령"이 되어 어색하므로 끝 마침표를 뗀다
-        lines += [f"• {_escape(c.description.rstrip('. '))}: `{_code(c.command)}`" for c in analysis.commands]
+        lines = ["*확인 명령어*"]
+        for c in analysis.commands:
+            # 설명이 "확인합니다."처럼 끝나면 어색하므로 끝 마침표를 떼고, 명령어는 다음 줄에 둔다 (길어도 읽기 쉽게)
+            lines += [f"• {_escape(c.description.rstrip('. '))}", f"  `{_code(c.command)}`"]
+        sections.append(lines)
     if analysis.missing:
-        lines += ["", f"*부족한 자료*: {_escape(', '.join(analysis.missing))}"]
-    return lines
+        sections.append(["*부족한 자료*", *(f"• {_escape(item)}" for item in analysis.missing)])
+    return _quote_sections(sections)
 
 
 def _failure_body(alerts: list[Alert], error: str | None) -> list[str]:
@@ -153,6 +156,16 @@ def _failure_body(alerts: list[Alert], error: str | None) -> list[str]:
     summary = annotations.get("summary") or annotations.get("description")
     if summary:
         lines.append(f"알람 요약: {_escape(summary[:500])}")
+    return _quote_sections([lines])
+
+
+def _quote_sections(sections: list[list[str]]) -> list[str]:
+    """섹션마다 인용(>)으로 묶는다. Slack에서 왼쪽에 세로 막대가 생기고, 빈 줄로 섹션이 나뉜다."""
+    lines: list[str] = []
+    for index, section in enumerate(sections):
+        if index:
+            lines.append("")
+        lines += [f"> {line}" for line in section]
     return lines
 
 

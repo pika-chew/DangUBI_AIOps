@@ -17,7 +17,6 @@ SETTING_KEYS = [
     "SLACK_CHANNEL_ID",
     "PROMETHEUS_URL",
     "LOKI_URL",
-    "GRAFANA_EXTERNAL_URL",
     "CONTEXT_MINUTES",
     "LOG_MAX_LINES",
     "CONTEXT_MAX_ALERTS",
@@ -65,5 +64,4 @@ def required_env(monkeypatch, tmp_path):
     """필수 값만 가짜로 채운다. 실제 토큰이 아니다."""
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
     monkeypatch.setenv("SLACK_CHANNEL_ID", "C0TEST")
-    monkeypatch.setenv("GRAFANA_EXTERNAL_URL", "http://grafana.test:3000")
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))

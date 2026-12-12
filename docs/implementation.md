@@ -34,7 +34,7 @@
 | 컨테이너 로그 | Compose `logging: journald` → Alloy가 수집 | 수집 대상 컨테이너 목록: `ansible/inventory/group_vars/monitoring/vars.yml`의 `alloy_journal_containers` |
 | Loki 라벨 (모니터링 VM 컨테이너) | `container`, `unit`, 공통 라벨 `env`, `cluster` | `ansible/roles/alloy/templates/config.alloy.j2` |
 | 시크릿 | ansible-vault 암호화 파일, `vault_` 접두어 | `ansible/inventory/group_vars/monitoring/vault.yml` |
-| Grafana 외부 주소 | 변수 `grafana_external_url` | defaults |
+| Grafana 외부 주소 | 변수 `grafana_external_url` | defaults (에이전트는 2026-12-12부터 쓰지 않음, 4.3) |
 | Docker 네트워크 MTU | 1450 (`monitoring_docker_mtu`) | Compose 기본 네트워크에 이미 적용 |
 | Jenkins | jenkins-vm, Ansible을 로컬에서 실행 가능 | `hosts.yml` (`ansible_connection: local`) |
 | AWS 알람 SNS 토픽 | `${name_prefix}-alarms` (`ubi-dev-alarms`) | `terraform_aws/modules/monitoring/notifications.tf` |
@@ -150,28 +150,36 @@ Holmes 쪽 한도는 `holmes/` 설정 파일에 둔다 (환경 변수가 아님)
 
 ### 4.3 AI 채널 메시지 형식
 
-설계서 4번의 예시 형식을 따른다.
+설계서 4번의 예시 형식에서 시작해, 2026-12-12에 가독성 기준으로 바꿨다.
+AIOps 도구들(New Relic, Datadog, Rootly)의 Slack 메시지처럼 **결론(원인 후보)을 먼저**, 섹션은 **인용(>)의 세로 막대로 묶고**, 부가 정보(모델·토큰)는 **하단에 작게** 둔다.
 
 ```
-[AI 분석] <알람 이름> · <대상>
-선별: <기본 경로 | 보조 경로 (사유)> | 발생: <KST 시각> | 심각도: <severity>
+🟠 *[AI 분석] <알람 이름> · <대상>*
+발생 <KST 시각> · 심각도 <severity> · 선별 <기본 경로 | 보조 경로 (사유)>
 
-원인 후보
-<가장 유력한 원인>
+> *원인 후보* · 확신도 <높음 | 보통 | 낮음>
+> <가장 유력한 원인>
 
-근거
-- <근거 1~3개>
+> *근거*
+> • <근거 1~3개>
 
-확인 명령어
-- <설명>: <읽기 전용 명령어 또는 쿼리>
+> *확인 명령어*
+> • <설명>
+>   `<읽기 전용 명령어 또는 쿼리>`
 
-링크: <Grafana 대시보드> | <기존 채널 원문 또는 콘솔>
+> *부족한 자료*            (있을 때만)
+> • <항목>
+
+_<분석 방식> · <모델> · 입력 N / 출력 N 토큰_
 ```
 
-- 링크의 Grafana 주소는 infra 레포의 `grafana_external_url` 값을 환경 변수로 받아 쓴다.
+- 심각도 표시: critical 🔴, warning 🟠, info 🔵, 그 밖 ⚪.
+- 비어 있는 섹션(근거, 확인 명령어, 부족한 자료)은 넣지 않는다.
+- 명령어는 설명 다음 줄에 둔다. 명령어가 길어도 설명과 섞이지 않게 하기 위해서다.
+- Grafana 링크는 넣지 않는다 (2026-12-12 결정). 그래서 `GRAFANA_EXTERNAL_URL` 설정도 없앴다 (infra env 파일의 값은 2-6에서 정리).
 - 분석에 실패하면 메시지를 버리지 않고, 알람 요약과 함께 "AI 분석 실패(사유)"를 올린다.
-- 메시지 하단에 사용 모델, 입력·출력 토큰 수, (2단계부터) 도구 호출 횟수를 작게 표시한다.
-- (2단계) 하단에 분석 방식을 함께 표시한다: `Holmes 조사 · 도구 N회` 또는 `기본 분석` (Holmes 실패로 전환된 경우 `Holmes 실패(사유) → 기본 분석`).
+- 하단: basic 모드는 `<모델> · 입력 … / 출력 … 토큰`. (2단계) Holmes 조사는 `Holmes 조사 · 도구 N회 · 입력 … / 출력 … 토큰`, Holmes 실패로 전환되면 `Holmes 실패(사유) → 기본 분석 · <모델> · …`.
+- 30분 안에 같은 알람이 다시 오면 새 메시지 대신 처음 메시지 끝에 `🔁 반복 N회 · 마지막 HH:MM KST`를 붙인다.
 
 ### 4.4 시스템 프롬프트 (`prompts/system.md`) 초안 요구사항
 

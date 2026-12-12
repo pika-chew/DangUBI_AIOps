@@ -41,7 +41,6 @@ class Settings(BaseSettings):
     # 같은 Compose 네트워크 안에서는 서비스 이름으로 접근한다
     prometheus_url: str = "http://prometheus:9090"
     loki_url: str = "http://loki:3100"
-    grafana_external_url: str
 
     # ===== 분석 방식 (2단계, 지시서 4.1) =====
     # holmes: Holmes 조사, 실패하면 1단계 방식(basic)으로 전환 / basic: 1단계 방식만

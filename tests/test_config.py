@@ -98,7 +98,6 @@ def test_env_file_is_read(monkeypatch, tmp_path):
     (tmp_path / ".env").write_text(
         "SLACK_BOT_TOKEN=xoxb-from-file\n"
         "SLACK_CHANNEL_ID=C0FILE\n"
-        "GRAFANA_EXTERNAL_URL=http://grafana.file:3000\n"
         "CONTEXT_MINUTES=5\n",
         encoding="utf-8",
     )
