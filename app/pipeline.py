@@ -1,5 +1,11 @@
 """알람 묶음 1개를 분석하는 흐름.
 
+ANALYSIS_MODE=holmes (2단계)
+  - 알람 내용·런북으로 질문 글을 만들어 마스킹한 뒤 Holmes에 조사를 맡긴다 (Holmes가 직접 Prometheus·Loki 조회)
+  - 답을 1단계와 같은 검사로 확인한다
+  - 호출 실패, 시간 초과, 검사 실패 중 하나면 아래 1단계 방식(비상용)으로 전환하고 사유를 남긴다
+
+ANALYSIS_MODE=basic (1단계 방식, Holmes 전환 시에도 이 흐름)
   1. 컨텍스트 수집 (Prometheus, Loki, 런북)
   2. 사용자 메시지 글 만들기
   3. 마스킹 (글 전체에 한 번)
@@ -15,11 +21,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from app.analysis import Analysis, parse_analysis
+from app.analysis import Analysis, ParseResult, parse_analysis
 from app.bedrock import BedrockResult, converse, get_bedrock_client, get_system_prompt
 from app.config import get_settings
 from app.context import GroupContext, collect_context
 from app.dedup import Reservation, dedup_key, get_dedup_store
+from app.holmes_client import HolmesResult, build_ask, get_holmes_client, get_holmes_prompt, investigate
 from app.masking import get_masker
 from app.models import Alert, WebhookPayload
 from app.prompt import build_user_message
@@ -39,6 +46,9 @@ class AnalysisOutcome:
     masked: dict[str, int] = field(default_factory=dict)
     slack: SlackResult | None = None  # 전송(또는 반복 표시 수정) 결과
     repeat_count: int = 1  # 2 이상이면 반복 알람이라 분석하지 않았다
+    method: str = "basic"  # 결과를 만든 방식: holmes(Holmes 조사) 또는 basic(1단계 방식)
+    holmes: HolmesResult | None = None  # Holmes를 불렀으면 그 결과 (도구 수·토큰, 실패 사유)
+    fallback_reason: str | None = None  # Holmes가 실패해 1단계 방식으로 전환했으면 그 사유
 
 
 def analyze_group(payload: WebhookPayload, alerts: list[Alert], now: float | None = None) -> AnalysisOutcome:
@@ -59,7 +69,7 @@ def analyze_group(payload: WebhookPayload, alerts: list[Alert], now: float | Non
 
     # 백그라운드 작업의 예외는 아무도 받아 주지 않으므로, 예상 못 한 오류도 여기서 잡아 실패로 남긴다
     try:
-        outcome = _analyze(group_key, alerts)
+        outcome = _run_analysis(group_key, alerts)
     except Exception as exc:
         logger.exception("analysis crashed", extra={"fields": {"group_key": group_key}})
         outcome = AnalysisOutcome(group=None, error=f"내부 오류: {type(exc).__name__}")
@@ -162,6 +172,76 @@ def _notify(group_key: str, alerts: list[Alert], outcome: AnalysisOutcome) -> tu
     return result, text
 
 
+def _run_analysis(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
+    """분석 방식을 고른다. holmes 모드에서 Holmes가 실패하면 1단계 방식으로 한 번 더 분석한다."""
+    if get_settings().analysis_mode != "holmes":
+        return _analyze(group_key, alerts)
+
+    try:
+        holmes_outcome = _investigate(group_key, alerts)
+    except Exception as exc:
+        # Holmes 경로의 예상 못 한 오류도 전환 사유로 다룬다 (비상용 분석까지 막히지 않게)
+        logger.exception("holmes crashed", extra={"fields": {"group_key": group_key}})
+        holmes_outcome = AnalysisOutcome(group=None, method="holmes", error=f"내부 오류: {type(exc).__name__}")
+
+    if holmes_outcome.error is None:
+        return holmes_outcome
+
+    logger.warning("analysis fallback", extra={"fields": {"group_key": group_key, "reason": holmes_outcome.error}})
+    outcome = _analyze(group_key, alerts)
+    outcome.holmes = holmes_outcome.holmes
+    outcome.fallback_reason = holmes_outcome.error
+    return outcome
+
+
+def _investigate(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
+    """Holmes 조사 1회. 실패하면 error가 채워진 결과를 돌려준다 (호출한 쪽이 1단계 방식으로 전환)."""
+    settings = get_settings()
+
+    # Holmes→Bedrock 요청은 LiteLLM이 마스킹하지만, Holmes 자체 로그에 원문이 남지 않게 여기서도 가린다
+    ask = build_ask(alerts, settings.runbooks_dir, settings.context_max_alerts)
+    masked_ask, masked = get_masker().mask(ask)
+
+    result = investigate(get_holmes_client(), settings, get_holmes_prompt(), masked_ask)
+    logger.info(
+        "holmes called",
+        extra={
+            "fields": {
+                "group_key": group_key,
+                "ask_chars": len(masked_ask),
+                "masked": masked,
+                "latency_ms": result.latency_ms,
+                "tool_calls": result.tool_calls,
+                "tool_errors": result.tool_errors,
+                # 어떤 도구를 썼는지는 조사 품질을 볼 때 필요하다 (도구 이름만, 인자·결과는 남기지 않는다)
+                "tools": result.tool_names,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+                "cached_tokens": result.cached_tokens,
+                "error": result.error,
+            }
+        },
+    )
+    outcome = AnalysisOutcome(group=None, method="holmes", holmes=result, masked=masked)
+    if result.error:
+        outcome.error = result.error
+        return outcome
+
+    parsed = parse_analysis(result.text)
+    if parsed.error:
+        outcome.error = parsed.error
+        return outcome
+
+    # 데이터 조회에 한 번도 성공하지 않고 쓴 답은 근거가 없다. 1단계의 "자료 없으면 낮음" 규칙과 같다
+    confidence_capped = result.tool_calls - result.tool_errors <= 0 and parsed.analysis.confidence != "낮음"
+    if confidence_capped:
+        parsed.analysis.confidence = "낮음"
+
+    _log_parsed(group_key, "holmes", parsed, confidence_capped)
+    outcome.analysis = parsed.analysis
+    return outcome
+
+
 def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
     settings = get_settings()
 
@@ -206,11 +286,17 @@ def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
     gaps = _collection_gaps(group)
     parsed.analysis.missing = gaps + [item for item in parsed.analysis.missing if item not in gaps]
 
+    _log_parsed(group_key, "basic", parsed, confidence_capped)
+    return AnalysisOutcome(group=group, analysis=parsed.analysis, bedrock=result, masked=masked)
+
+
+def _log_parsed(group_key: str, method: str, parsed: ParseResult, confidence_capped: bool) -> None:
     logger.info(
         "analysis parsed",
         extra={
             "fields": {
                 "group_key": group_key,
+                "method": method,
                 "confidence": parsed.analysis.confidence,
                 "confidence_capped": confidence_capped,
                 "evidence": len(parsed.analysis.evidence),
@@ -221,7 +307,6 @@ def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
             }
         },
     )
-    return AnalysisOutcome(group=group, analysis=parsed.analysis, bedrock=result, masked=masked)
 
 
 def _has_evidence(group: GroupContext) -> bool:

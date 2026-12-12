@@ -359,3 +359,173 @@ def test_dedup_store_error_still_analyzes(required_env, mock_sources, bedrock, m
     # 중복 방지가 안 돼도 알람 분석은 한다
     assert outcome.analysis is not None and len(slack_posts) == 1
     assert any(record.getMessage() == "dedup unavailable" for record in caplog.records)
+
+
+# ---------- 2단계: Holmes 조사와 1단계 방식 전환 ----------
+
+HOLMES_ANSWER = {
+    "cause": "VAULT_ADDR 환경 변수가 없어 시작 시 설정 로드 실패",
+    "confidence": "높음",
+    "evidence": ["로그: load config: VAULT_ADDR: required 반복"],
+    "commands": [
+        {"description": "파드 상태", "command": "kubectl describe pod sync-1 -n dangubi"},
+        {"description": "삭제", "command": "kubectl delete pod sync-1 -n dangubi"},
+    ],
+    "missing": [],
+}
+
+
+class FakeHolmes:
+    """holmes_client.investigate 대신 쓴다. 받은 질문을 기록하고 정해 둔 결과를 돌려준다."""
+
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error  # 지정하면 예외를 던진다 (예상 못 한 오류)
+        self.calls = []
+
+    def __call__(self, client, settings, system_prompt, ask):
+        self.calls.append({"system_prompt": system_prompt, "ask": ask})
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def holmes_result(**overrides):
+    values = {
+        "text": "조사 결과입니다.\n```json\n" + json.dumps(HOLMES_ANSWER, ensure_ascii=False) + "\n```",
+        "tool_calls": 5,
+        "tool_names": ["list_prometheus_rules", "grafana_loki_query"],
+        "input_tokens": 69986,
+        "output_tokens": 2130,
+        "latency_ms": 20500,
+    }
+    values.update(overrides)
+    return pipeline.HolmesResult(**values)
+
+
+@pytest.fixture
+def holmes_mode(required_env, monkeypatch):
+    monkeypatch.setenv("ANALYSIS_MODE", "holmes")
+    monkeypatch.setenv("HOLMES_API_KEY", "test-holmes-key")
+
+
+@pytest.fixture
+def holmes(monkeypatch):
+    fake = FakeHolmes(result=holmes_result())
+    monkeypatch.setattr(pipeline, "investigate", fake)
+    return fake
+
+
+def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedrock, caplog):
+    caplog.set_level(logging.INFO)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.error is None and outcome.method == "holmes"
+    assert outcome.analysis.cause.startswith("VAULT_ADDR")
+    assert outcome.analysis.confidence == "높음"
+    assert outcome.holmes.tool_calls == 5 and outcome.fallback_reason is None
+    # 1단계 방식(자료 수집·Bedrock)은 부르지 않는다
+    assert bedrock.requests == []
+    # 지시문은 Holmes용, 질문에는 알람 내용이 들어간다
+    call = holmes.calls[-1]
+    assert call["system_prompt"].startswith("당신은 하이브리드 관측 환경의 알람을 조사하는")
+    assert "# 알람 1: NodeMemoryHigh" in call["ask"] and "instance=os-cmp1" in call["ask"]
+
+    called = fields_of(caplog, "holmes called")[-1]
+    assert (called["tool_calls"], called["input_tokens"], called["error"]) == (5, 69986, None)
+    assert fields_of(caplog, "analysis parsed")[-1]["method"] == "holmes"
+
+
+def test_holmes_write_command_is_filtered(holmes_mode, holmes, bedrock, caplog):
+    caplog.set_level(logging.INFO)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert [c.command for c in outcome.analysis.commands] == ["kubectl describe pod sync-1 -n dangubi"]
+    assert fields_of(caplog, "analysis parsed")[-1]["blocked_commands"] == 1
+
+
+def test_ask_to_holmes_is_masked_and_not_logged(holmes_mode, holmes, bedrock, caplog):
+    caplog.set_level(logging.INFO)
+    alert = make_alert("os-cmp1")
+    alert.annotations["description"] = SECRET_LOG_LINE
+
+    run([alert])
+
+    ask = holmes.calls[-1]["ask"]
+    assert "hunter2" not in ask and "010-1234-5678" not in ask
+    assert "[PHONE]" in ask
+    assert fields_of(caplog, "holmes called")[-1]["masked"]
+    assert "hunter2" not in caplog.text and "010-1234-5678" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        holmes_result(text=None, error="시간 초과 (180초)"),
+        holmes_result(text=None, error="연결 실패: ConnectError", tool_calls=0),
+        holmes_result(text="JSON이 아닌 답"),
+    ],
+    ids=["timeout", "connection", "format"],
+)
+def test_holmes_failure_falls_back_to_basic(holmes_mode, mock_sources, bedrock, monkeypatch, caplog, result):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(pipeline, "investigate", FakeHolmes(result=result))
+
+    outcome = run([make_alert("os-cmp1")])
+
+    # 1단계 방식의 답이 쓰이고, 전환 사유가 남는다
+    assert outcome.error is None and outcome.method == "basic"
+    assert outcome.analysis.cause == GOOD_ANSWER["cause"]
+    assert len(bedrock.requests) == 1
+    reason = result.error or "응답 형식 오류: JSON이 아님"
+    assert outcome.fallback_reason == reason
+    assert outcome.holmes is result
+    assert fields_of(caplog, "analysis fallback")[-1]["reason"] == reason
+
+
+def test_holmes_crash_falls_back_to_basic(holmes_mode, mock_sources, bedrock, monkeypatch, caplog):
+    monkeypatch.setattr(pipeline, "investigate", FakeHolmes(error=RuntimeError("boom")))
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.method == "basic" and outcome.analysis is not None
+    assert outcome.fallback_reason == "내부 오류: RuntimeError"
+    assert len(bedrock.requests) == 1
+
+
+@pytest.mark.parametrize(("tool_calls", "tool_errors"), [(0, 0), (3, 3)], ids=["no-tools", "all-tools-failed"])
+def test_holmes_confidence_is_capped_without_data(holmes_mode, bedrock, monkeypatch, caplog, tool_calls, tool_errors):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(
+        pipeline, "investigate", FakeHolmes(result=holmes_result(tool_calls=tool_calls, tool_errors=tool_errors))
+    )
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.method == "holmes"
+    assert outcome.analysis.confidence == "낮음"
+    assert fields_of(caplog, "analysis parsed")[-1]["confidence_capped"] is True
+
+
+def test_basic_mode_never_calls_holmes(required_env, mock_sources, bedrock, holmes, caplog):
+    caplog.set_level(logging.INFO)
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert holmes.calls == []
+    assert outcome.method == "basic" and outcome.holmes is None and outcome.fallback_reason is None
+    assert len(bedrock.requests) == 1
+    assert fields_of(caplog, "holmes called") == []
+
+
+def test_both_paths_failing_still_posts_to_slack(holmes_mode, mock_sources, monkeypatch, slack_posts):
+    monkeypatch.setattr(pipeline, "investigate", FakeHolmes(result=holmes_result(text=None, error="시간 초과 (180초)")))
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: FakeBedrock(error=ReadTimeoutError(endpoint_url="x")))
+
+    outcome = run([make_alert("os-cmp1")])
+
+    assert outcome.analysis is None and outcome.error
+    assert outcome.fallback_reason == "시간 초과 (180초)"
+    assert len(slack_posts) == 1 and "AI 분석 실패" in slack_posts[0]["text"]
