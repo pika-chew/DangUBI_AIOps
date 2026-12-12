@@ -44,6 +44,23 @@ def test_non_json_is_format_error(text):
     assert result.error.startswith("응답 형식 오류")
 
 
+@pytest.mark.parametrize(
+    ("text", "detail"),
+    [
+        ("원인은 메모리입니다.", "중괄호 없음"),
+        ("{broken json", "중괄호 없음"),
+        # 명령어 안의 \| 를 JSON 이스케이프(\\|) 없이 쓴 경우. 위치는 앞 문장을 포함한 원문 기준이다
+        ('답입니다 {"command": "grep a\\|b"}', "Invalid \\escape (원문 위치 24)"),
+        ("{}", None),  # JSON은 맞고 필드 검사에서 떨어진 경우
+    ],
+    ids=["no-brace", "no-closing-brace", "bad-escape", "schema"],
+)
+def test_json_failure_detail(text, detail):
+    result = parse_analysis(text)
+
+    assert result.detail == detail
+
+
 def test_wrong_confidence_is_format_error():
     result = parse_analysis(answer(confidence="매우 높음"))
 

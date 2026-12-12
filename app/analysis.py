@@ -50,12 +50,13 @@ class ParseResult:
     analysis: Analysis | None
     error: str | None = None
     blocked_commands: list[str] = field(default_factory=list)  # 걸러낸 명령어 (로그에는 개수만 남긴다)
+    detail: str | None = None  # JSON이 깨진 이유와 위치 (로그용)
 
 
 def parse_analysis(text: str) -> ParseResult:
-    data = _extract_json(text)
+    data, detail = _extract_json(text)
     if data is None:
-        return ParseResult(analysis=None, error="응답 형식 오류: JSON이 아님")
+        return ParseResult(analysis=None, error="응답 형식 오류: JSON이 아님", detail=detail)
     try:
         analysis = Analysis.model_validate(data)
     except ValidationError as exc:
@@ -72,16 +73,18 @@ def parse_analysis(text: str) -> ParseResult:
     return ParseResult(analysis=analysis, blocked_commands=blocked)
 
 
-def _extract_json(text: str) -> dict | None:
+def _extract_json(text: str) -> tuple[dict | None, str | None]:
+    """(꺼낸 객체, 실패 이유)를 돌려준다."""
     # 지시해도 ```json ... ``` 으로 감싸거나 앞뒤에 문장을 붙이는 경우가 있어, 첫 { 부터 마지막 } 까지를 꺼낸다
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
-        return None
+        return None, "중괄호 없음"
     try:
         data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+    except json.JSONDecodeError as exc:
+        # 위치는 원문 기준으로 바꿔 남긴다 (로그의 앞뒤 일부와 맞춰 보기 위해)
+        return None, f"{exc.msg} (원문 위치 {start + exc.pos})"
+    return data, None  # { 로 시작해 } 로 끝나므로 성공하면 항상 객체다
 
 
 # ---------- 명령어 검사 ----------
