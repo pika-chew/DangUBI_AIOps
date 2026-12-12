@@ -53,7 +53,7 @@
 | Alertmanager | `http://alertmanager:9093` |
 | 에이전트 (Alertmanager가 웹훅을 보낼 주소) | `http://ai-analyzer:8000/webhook` |
 | (2단계) LiteLLM 프록시 | `http://litellm:4000` |
-| (2단계) Holmes 서버 | `http://holmes:<포트>` (포트는 2-3에서 확인) |
+| (2단계) Holmes 서버 | `http://holmes:5050` |
 
 에이전트 포트는 **호스트에 열지 않는다**(같은 네트워크의 Alertmanager만 접근). Holmes와 LiteLLM 포트도 같은 규칙을 따른다. 로컬 디버깅이 필요하면 `127.0.0.1`에만 바인딩한다.
 
@@ -499,9 +499,28 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 7. Holmes는 버전을 고정한 공식 이미지를 쓰고, 설정 파일은 Ansible 템플릿으로 렌더링한다 (`prometheus.yml.j2`와 같은 방식)
 
 **완료 조건**
-- `ansible-playbook playbooks/monitoring.yml --ask-vault-pass` 후 세 컨테이너가 뜨고, 기존 모니터링 컨테이너는 재시작되지 않는다
-- 모니터링 VM에서 테스트 알람을 보내면 AI 채널에 `Holmes 조사 · 도구 N회` 메시지가 온다
-- Holmes 컨테이너를 멈추면 `기본 분석` 메시지가 온다
+- [x] `ansible-playbook playbooks/monitoring.yml --ask-vault-pass` 후 세 컨테이너가 뜨고, 기존 모니터링 컨테이너는 재시작되지 않는다
+- [x] 모니터링 VM에서 테스트 알람을 보내면 AI 채널에 `Holmes 조사 · 도구 N회` 메시지가 온다
+- [x] Holmes 컨테이너를 멈추면 `기본 분석` 메시지가 온다
+
+**결과:** 2026-12-12 완료 (infra PR #60)
+- `infra-drafts/`는 만들지 않고 infra 레포 작업 브랜치에서 바로 작업했다 (1단계와 같은 방식, 2026-12-12 결정)
+- 구성
+
+  | | holmes | litellm |
+  |---|---|---|
+  | 이미지 | 공식 `holmes:0.49.0` (digest 고정, `ai_holmes_image`) | `dangubi-aiops-litellm` (AIOps Jenkins가 `ai_litellm_image` 기록) |
+  | 실행 사용자 | nobody(65534). 공식 이미지는 root로 뜨지만 쓰는 파일이 없어 비루트로 돌린다 (로컬에서 조사까지 확인) | 10003 |
+  | 메모리 한도 | 1g (대기 약 380MB) | 768m (대기 약 390MB) |
+  | 호스트 포트 | 없음 | 없음 |
+  | 설정 | `templates/holmes-config.yaml.j2`(0644) + `holmes.env.j2`(0600) | `litellm.env.j2`(0600) |
+
+- 키: AWS 키(`ubi-aiops`)는 에이전트와 LiteLLM에만 있다. 새 시크릿은 `vault_ai_holmes_api_key`(에이전트→Holmes), `vault_ai_litellm_master_key`(Holmes→LiteLLM)
+- 되돌리기: infra `ai_analyzer_analysis_mode: basic`으로 바꾸고 playbook을 실행하면 Holmes를 부르지 않는다
+- 배포: playbook `failed=0`, 기존 모니터링 컨테이너 5개는 재시작되지 않음. 모니터링 VM 메모리는 15GB 중 사용 1.9GB라 여유 충분
+- 확인: Holmes 설정 로드(`openai/haiku`), nobody 실행, Holmes에 AWS 키 없음, 테스트 알람 2건(Holmes 조사 / Holmes 중지 시 기본 분석) 모두 AI 채널 전송
+- 첫 실제 알람: 배포 직후 계속 울리던 `NodeDiskAlmostFull`(os-cmp1 외 1건)을 Holmes가 분석해 보냈다. 원인을 단정하지 않고 du 등을 "부족한 자료"로 적은 것은 맞았지만, **남은 공간 %를 사용률로 읽었다** (6장)
+- 함께 고친 것: infra terraform 파이프라인이 5분 주기 스캔(Branch indexing)으로 시작될 때 잡 설정의 경로 필터를 거치지 않아, AIOps 이미지 커밋(ansible만 변경)마다 AWS Plan까지 돌았다. Jenkinsfile에 `Detect Changes` stage를 넣어 `terraform_aws/` 변경이 없으면 건너뛴다 (infra PR #59)
 
 #### 2-7. 운영 관찰
 
@@ -598,6 +617,9 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 - (2단계 이후) 비상용 분석도 LiteLLM을 거치게 할지 (지금은 Nova를 바로 호출)
 - (3단계) CloudWatch 조회 도구를 Holmes에 붙이는 방식
 - (2단계 이후) Holmes 조사 과정(조회한 도구, 짧은 판단 근거)을 AI 메시지의 스레드 답글로 남기기. 본문은 지금 양식을 유지하고, 상태를 바꾸는 명령어는 넣지 않는다
-- (1단계 비상용 분석) 디스크 알람에서 남은 공간 %를 사용률 %로 잘못 읽는 문제 (2-5에서 Nova가 "4.9%라 조건 불만족, 확신도 높음"으로 오답). 모델에 넘기는 메트릭 값의 의미(남은 공간/사용률)가 드러나게 수집·표시 방식을 고친다
+- (2-7) 디스크 알람에서 남은 공간 %를 사용률 %로 잘못 읽는 문제. 두 방식 공통이다
+  - 2-5: Nova가 "4.9%라 조건 불만족, 확신도 높음"으로 오답
+  - 2-6 운영 첫 알람: Holmes가 os-cmp1의 남은 공간 변화(약 1% → 12.6%)를 "사용률 12.6% → 1.2%"로 적음
+  - 고칠 방향: 환경 설명(`prompts/environment.md`)에 NodeDisk 알람 값은 남은 공간 %라고 명시하고, 1단계 수집 결과에도 값의 의미가 드러나게 한다. 2-7에서 다른 오독 사례와 함께 본다
 - 시스템 프롬프트 최종 문구
 - 5단계 이미지 태그 파일 위치와 에이전트만 배포하는 Ansible 실행 방식
