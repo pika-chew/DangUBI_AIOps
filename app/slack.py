@@ -29,7 +29,7 @@ TARGET_LABELS = ("instance", "node", "pod", "container", "job")
 # 4단계(보조 경로)가 생기기 전까지는 모두 기본 경로(Alertmanager 알람)다
 ROUTE_DEFAULT = "기본 경로"
 # 심각도 표시 (알람 라벨 severity). 목록에 없는 값은 흰 원
-SEVERITY_ICONS = {"critical": "🔴", "warning": "🟠", "info": "🔵"}
+SEVERITY_ICONS = {"critical": "🚨", "warning": "⚠️", "info": "📢"}
 # 하단의 "Holmes 실패(사유)"에 넣을 사유 최대 길이 (긴 오류 문구로 하단이 길어지지 않게)
 MAX_FALLBACK_REASON_CHARS = 60
 
@@ -131,7 +131,7 @@ def _header(alerts: list[Alert]) -> list[str]:
     icon = SEVERITY_ICONS.get(severity, "⚪")
     return [
         f"{icon} *[AI 분석] {_escape(first.name)} · {_escape(target)}*",
-        f"발생 {started} · 심각도 {_escape(severity)} · 선별 {ROUTE_DEFAULT}",
+        f"발생 : {started} / 심각도 : {_escape(severity)} / 선별 : {ROUTE_DEFAULT}",
     ]
 
 

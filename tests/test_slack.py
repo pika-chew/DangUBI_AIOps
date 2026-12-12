@@ -43,8 +43,8 @@ def test_success_message_follows_format():
     # 결론(원인 후보) 먼저, 섹션은 인용(>)으로 묶고, 모델·토큰은 하단에 작게 (링크 없음)
     assert text == "\n".join(
         [
-            "🟠 *[AI 분석] NodeMemoryHigh · os-cmp2*",
-            "발생 2026-12-09 10:53 KST · 심각도 warning · 선별 기본 경로",
+            "⚠️ *[AI 분석] NodeMemoryHigh · os-cmp2*",
+            "발생 : 2026-12-09 10:53 KST / 심각도 : warning / 선별 : 기본 경로",
             "",
             "> *원인 후보* · 확신도 보통",
             "> 조회 범위에서는 조건을 넘지 않음",
@@ -65,7 +65,7 @@ def test_success_message_follows_format():
 
 
 @pytest.mark.parametrize(
-    ("severity", "icon"), [("critical", "🔴"), ("warning", "🟠"), ("info", "🔵"), ("none", "⚪")]
+    ("severity", "icon"), [("critical", "🚨"), ("warning", "⚠️"), ("info", "📢"), ("none", "⚪")]
 )
 def test_severity_icon(severity, icon):
     text = build_message([make_alert(severity=severity)], ANALYSIS, None, None)
@@ -120,7 +120,7 @@ def test_target_falls_back_to_pod():
     text = build_message([alert], ANALYSIS, None, None)
 
     assert "· collector-7d9f*" in text
-    assert "심각도 -" in text and text.startswith("⚪")
+    assert "심각도 : -" in text and text.startswith("⚪")
 
 
 def test_special_characters_are_escaped():
