@@ -37,6 +37,34 @@ BEDROCK = BedrockResult(text="{}", model_id="global.amazon.nova-2-lite-v1:0", in
 # ---------- 메시지 모양 ----------
 
 
+KSM = {"instance": "kube-state-metrics.monitoring.svc:8080", "job": "kube-state-metrics"}
+
+
+@pytest.mark.parametrize(
+    ("labels", "target"),
+    [
+        # K8s 알람은 수집기 주소(instance) 대신 namespace/객체 이름
+        ({**KSM, "namespace": "dangubi", "pod": "sync-785f", "container": "dangubi-sync"}, "dangubi/sync-785f"),
+        ({**KSM, "namespace": "dangubi", "deployment": "collector"}, "dangubi/collector"),
+        ({**KSM, "namespace": "dangubi-data", "persistentvolumeclaim": "pg-data"}, "dangubi-data/pg-data"),
+        # 노드 알람은 node 라벨 (instance는 수집기 주소)
+        ({**KSM, "node": "k8s-worker-4"}, "k8s-worker-4"),
+        # VM·서버 알람은 instance
+        ({"instance": "os-cmp1", "job": "integrations/unix"}, "os-cmp1"),
+        ({"job": "vault"}, "vault"),
+        ({"namespace": "dangubi"}, "dangubi"),
+        ({}, "-"),
+    ],
+    ids=["pod", "deployment", "pvc", "k8s-node", "vm", "job-only", "namespace-only", "none"],
+)
+def test_title_target(labels, target):
+    alert = Alert(status="firing", labels={"alertname": "A", **labels}, starts_at=datetime(2026, 12, 9, 1, 53, tzinfo=UTC))
+
+    text = build_message([alert], ANALYSIS, None, None)
+
+    assert text.splitlines()[0].endswith(f"[AI 분석] A · {target}*")
+
+
 def test_success_message_follows_format():
     text = build_message([make_alert()], ANALYSIS, None, BEDROCK)
 
@@ -110,7 +138,7 @@ def test_several_alerts_show_count():
     assert "*[AI 분석] NodeMemoryHigh · os-cmp1 외 2건*" in text
 
 
-def test_target_falls_back_to_pod():
+def test_k8s_alert_without_severity():
     alert = Alert(
         status="firing",
         labels={"alertname": "KubePodCrashLooping", "namespace": "dangubi", "pod": "collector-7d9f"},
@@ -119,7 +147,7 @@ def test_target_falls_back_to_pod():
 
     text = build_message([alert], ANALYSIS, None, None)
 
-    assert "· collector-7d9f*" in text
+    assert "· dangubi/collector-7d9f*" in text
     assert "심각도 : -" in text and text.startswith("⚪")
 
 
