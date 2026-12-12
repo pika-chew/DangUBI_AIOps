@@ -34,7 +34,7 @@
 | 컨테이너 로그 | Compose `logging: journald` → Alloy가 수집 | 수집 대상 컨테이너 목록: `ansible/inventory/group_vars/monitoring/vars.yml`의 `alloy_journal_containers` |
 | Loki 라벨 (모니터링 VM 컨테이너) | `container`, `unit`, 공통 라벨 `env`, `cluster` | `ansible/roles/alloy/templates/config.alloy.j2` |
 | 시크릿 | ansible-vault 암호화 파일, `vault_` 접두어 | `ansible/inventory/group_vars/monitoring/vault.yml` |
-| Grafana 외부 주소 | 변수 `grafana_external_url` | defaults |
+| Grafana 외부 주소 | 변수 `grafana_external_url` | defaults (에이전트는 2026-12-12부터 쓰지 않음, 4.3) |
 | Docker 네트워크 MTU | 1450 (`monitoring_docker_mtu`) | Compose 기본 네트워크에 이미 적용 |
 | Jenkins | jenkins-vm, Ansible을 로컬에서 실행 가능 | `hosts.yml` (`ansible_connection: local`) |
 | AWS 알람 SNS 토픽 | `${name_prefix}-alarms` (`ubi-dev-alarms`) | `terraform_aws/modules/monitoring/notifications.tf` |
@@ -127,16 +127,18 @@ DangUBI_AIOps/
 | `DEDUP_WINDOW_MINUTES` | 30 | 같은 알람을 다시 분석하지 않을 시간 |
 | `BEDROCK_MAX_TOKENS` | 1500 | 응답 최대 토큰 |
 | `BEDROCK_TEMPERATURE` | 0.1 | 낮을수록 일관된 답변. 값이 비어 있으면 요청에 넣지 않는다 (Claude Haiku 5.5는 기본값이 아닌 temperature를 거부하므로, 모델 교체 시 비워 둔다) |
-| `ANALYSIS_MODE` | `holmes` | (2단계) `holmes`: Holmes 조사, 실패 시 1단계 방식 / `basic`: 1단계 방식만 (비교·긴급 전환용) |
-| `HOLMES_URL` | `http://holmes:<포트>` | (2단계) Holmes 서버 주소 |
+| `ANALYSIS_MODE` | `basic` | (2단계) `holmes`: Holmes 조사, 실패 시 1단계 방식 / `basic`: 1단계 방식만 (비교·긴급 전환용). 코드 기본값은 `basic`이고 운영은 2-6에서 infra env 파일로 `holmes`를 켠다 (Holmes 배포 전에 이미지가 올라가도 동작이 바뀌지 않게, 2026-12-12 결정) |
+| `HOLMES_URL` | `http://holmes:5050` | (2단계) Holmes 서버 주소 |
 | `HOLMES_TIMEOUT_SECONDS` | 180 | (2단계) Holmes 조사 1회 최대 시간. 넘으면 1단계 방식으로 전환 |
+| `HOLMES_API_KEY` | (시크릿) | (2단계) Holmes 서버의 API 키와 같은 값. `ANALYSIS_MODE=holmes`일 때만 필수 (없으면 시작 실패) |
 
 Holmes 쪽 한도는 `holmes/` 설정 파일에 둔다 (환경 변수가 아님).
 
 | 설정 | 임시값 | 의미 |
 | --- | --- | --- |
 | `max_steps` | 10 | (2단계) Holmes 조사 1회의 최대 단계(모델 호출) 수 |
-| 도구 조회 기간·결과 크기 한도 | 미정 | Holmes 기본 도구에서 걸 수 있는지 2-3에서 확인한다 |
+| Prometheus 쿼리 시간 한도 | 기본 20초, 최대 60초 | (2단계) `query_timeout_seconds_default`/`_hard_max` (2-3에서 확인) |
+| Loki 조회 | 시간 한도 20초, 기본 최근 7일·최대 100줄 | (2단계) `timeout_seconds`. 기간·줄 수 기본값은 Holmes 코드 값이고 모델이 바꿀 수 있다 (2-3에서 확인) |
 
 ### 4.2 마스킹
 
@@ -148,28 +150,36 @@ Holmes 쪽 한도는 `holmes/` 설정 파일에 둔다 (환경 변수가 아님)
 
 ### 4.3 AI 채널 메시지 형식
 
-설계서 4번의 예시 형식을 따른다.
+설계서 4번의 예시 형식에서 시작해, 2026-12-12에 가독성 기준으로 바꿨다.
+AIOps 도구들(New Relic, Datadog, Rootly)의 Slack 메시지처럼 **결론(원인 후보)을 먼저**, 섹션은 **인용(>)의 세로 막대로 묶고**, 부가 정보(모델·토큰)는 **하단에 작게** 둔다.
 
 ```
-[AI 분석] <알람 이름> · <대상>
-선별: <기본 경로 | 보조 경로 (사유)> | 발생: <KST 시각> | 심각도: <severity>
+⚠️ *[AI 분석] <알람 이름> · <대상>*
+발생 : <KST 시각> / 심각도 : <severity> / 선별 : <기본 경로 | 보조 경로 (사유)>
 
-원인 후보
-<가장 유력한 원인>
+> *원인 후보* · 확신도 <높음 | 보통 | 낮음>
+> <가장 유력한 원인>
 
-근거
-- <근거 1~3개>
+> *근거*
+> • <근거 1~3개>
 
-확인 명령어
-- <설명>: <읽기 전용 명령어 또는 쿼리>
+> *확인 명령어*
+> • <설명>
+>   `<읽기 전용 명령어 또는 쿼리>`
 
-링크: <Grafana 대시보드> | <기존 채널 원문 또는 콘솔>
+> *부족한 자료*            (있을 때만)
+> • <항목>
+
+_<분석 방식> · <모델> · 입력 N / 출력 N 토큰_
 ```
 
-- 링크의 Grafana 주소는 infra 레포의 `grafana_external_url` 값을 환경 변수로 받아 쓴다.
+- 심각도 표시: critical 🚨, warning ⚠️, info 📢, 그 밖 ⚪.
+- 비어 있는 섹션(근거, 확인 명령어, 부족한 자료)은 넣지 않는다.
+- 명령어는 설명 다음 줄에 둔다. 명령어가 길어도 설명과 섞이지 않게 하기 위해서다.
+- Grafana 링크는 넣지 않는다 (2026-12-12 결정). 그래서 `GRAFANA_EXTERNAL_URL` 설정도 없앴다 (infra env 파일의 값은 2-6에서 정리).
 - 분석에 실패하면 메시지를 버리지 않고, 알람 요약과 함께 "AI 분석 실패(사유)"를 올린다.
-- 메시지 하단에 사용 모델, 입력·출력 토큰 수, (2단계부터) 도구 호출 횟수를 작게 표시한다.
-- (2단계) 하단에 분석 방식을 함께 표시한다: `Holmes 조사 · 도구 N회` 또는 `기본 분석` (Holmes 실패로 전환된 경우 `Holmes 실패(사유) → 기본 분석`).
+- 하단: basic 모드는 `<모델> · 입력 … / 출력 … 토큰`. (2단계) Holmes 조사는 `Holmes 조사 · 도구 N회 · 입력 … / 출력 … 토큰`, Holmes 실패로 전환되면 `Holmes 실패(사유) → 기본 분석 · <모델> · …`.
+- 30분 안에 같은 알람이 다시 오면 새 메시지 대신 처음 메시지 끝에 `🔁 반복 N회 · 마지막 HH:MM KST`를 붙인다.
 
 ### 4.4 시스템 프롬프트 (`prompts/system.md`) 초안 요구사항
 
@@ -400,9 +410,23 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 5. 로그: Holmes 호출 결과(성공·실패 사유, 소요 시간, 도구 호출 수, 토큰 수)
 6. 테스트: Holmes 응답 모의 객체로 정상, 시간 초과, 형식 오류, 쓰기 명령 포함 경우를 각각 확인하고, `basic` 모드가 Holmes를 부르지 않는지 확인
 
+**결정 (2026-12-12)**
+- `ANALYSIS_MODE` 코드 기본값은 `basic`. Holmes 배포(2-6) 전에 이 이미지가 VM에 올라가도 동작이 바뀌지 않게 하고, 운영은 infra env 파일에서 `holmes`로 켠다. `holmes` 모드는 `HOLMES_API_KEY`가 없으면 시작하지 않는다
+- Holmes에 보내는 질문 글(알람 + 런북)도 에이전트가 마스킹한다. LiteLLM이 Bedrock 요청을 마스킹하지만, Holmes 자체 로그에 원문이 남지 않게 하는 이중 방어다
+- `response_format`(JSON 강제)은 쓰지 않는다. 검사기(`parse_analysis`)가 앞뒤 설명 문장이 붙은 답에서도 JSON을 꺼낸다. Bedrock의 JSON 강제는 내부적으로 도구 호출을 써서 Holmes의 도구 호출과 섞일 수 있다. 2-5에서 형식 오류가 실제로 나오면 다시 본다
+- Holmes 답은 데이터 조회 도구 성공이 0회면 확신도를 "낮음"으로 내린다 (1단계의 "자료 없으면 낮음"과 같은 규칙). TodoWrite(조사 할 일 메모)는 조회 횟수에서 뺀다
+- Slack 하단에 Holmes 성공 시 모델 이름은 넣지 않는다. Holmes 응답에 모델 이름이 없고, LiteLLM 뒤의 모델은 infra 설정이 정한다
+
 **완료 조건**
-- `pytest` 통과 (Holmes, Bedrock, Slack 모두 모의)
-- `ANALYSIS_MODE=basic`에서 1단계와 같은 메시지가 나온다
+- [x] `pytest` 통과 (Holmes, Bedrock, Slack 모두 모의)
+- [x] `ANALYSIS_MODE=basic`에서 1단계와 같은 메시지가 나온다
+
+**결과:** 2026-12-12 완료
+- `pytest` 295개 통과 (2-4에서 39개 추가: 설정 4, Holmes 클라이언트 16, 파이프라인 14, Slack 하단 5)
+- `app/holmes_client.py`: 질문 글 만들기, `POST /api/chat` 1회(연결 5초·응답 `HOLMES_TIMEOUT_SECONDS`), 답·데이터 도구 수·조사 전체 토큰 합계 추출. 실패는 예외 없이 사유로 돌려준다 (시간 초과, 연결 실패, 401, HTTP 오류, 응답 형식 오류)
+- `pipeline.py`: holmes 모드에서 Holmes → 검사 → 실패 시 기본 분석 전환. Holmes 쪽 예상 못 한 오류도 전환 사유로 처리
+- Slack 하단: `Holmes 조사 · 도구 N회 · 입력 … / 출력 … 토큰` / `Holmes 실패(사유) → 기본 분석 · <모델> · …` / basic은 1단계와 같음 (테스트로 글자 단위 비교)
+- `holmes/ask_local.py`도 같은 `holmes_client` 코드를 쓴다. 실제 Holmes와 함께 돌리는 확인은 2-5에서 한다
 
 #### 2-5. 로컬 통합 테스트
 

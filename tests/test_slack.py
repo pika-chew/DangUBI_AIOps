@@ -7,10 +7,10 @@ import respx
 
 from app.analysis import Analysis, Command
 from app.bedrock import BedrockResult
+from app.holmes_client import HolmesResult
 from app.models import Alert
 from app.slack import build_message, post_message, update_message, with_repeat_footer
 
-GRAFANA = "http://grafana.test:3000"
 POST_URL = "https://slack.com/api/chat.postMessage"
 UPDATE_URL = "https://slack.com/api/chat.update"
 
@@ -38,45 +38,74 @@ BEDROCK = BedrockResult(text="{}", model_id="global.amazon.nova-2-lite-v1:0", in
 
 
 def test_success_message_follows_format():
-    text = build_message([make_alert()], ANALYSIS, None, BEDROCK, GRAFANA)
+    text = build_message([make_alert()], ANALYSIS, None, BEDROCK)
 
-    assert text.splitlines()[:2] == [
-        "*[AI 분석] NodeMemoryHigh · os-cmp2*",
-        "선별: 기본 경로 | 발생: 2026-12-09 10:53 KST | 심각도: warning",
-    ]
-    assert "*원인 후보* (확신도: 보통)\n조회 범위에서는 조건을 넘지 않음" in text
-    assert "*근거*\n• 메모리 사용률 28.5%로 안정" in text
-    assert "*확인 명령어*\n• 컨테이너 상태: `docker ps --filter name=neutron_openvswitch_agent`" in text
-    assert "*부족한 자료*: 로그: 에이전트 조회 실패" in text
-    assert f"링크: <{GRAFANA}|Grafana>" in text
-    assert text.endswith("_global.amazon.nova-2-lite-v1:0 · 입력 13,890 / 출력 346 토큰_")
+    # 결론(원인 후보) 먼저, 섹션은 인용(>)으로 묶고, 모델·토큰은 하단에 작게 (링크 없음)
+    assert text == "\n".join(
+        [
+            "⚠️ *[AI 분석] NodeMemoryHigh · os-cmp2*",
+            "발생 : 2026-12-09 10:53 KST / 심각도 : warning / 선별 : 기본 경로",
+            "",
+            "> *원인 후보* · 확신도 보통",
+            "> 조회 범위에서는 조건을 넘지 않음",
+            "",
+            "> *근거*",
+            "> • 메모리 사용률 28.5%로 안정",
+            "",
+            "> *확인 명령어*",
+            "> • 컨테이너 상태",
+            ">   `docker ps --filter name=neutron_openvswitch_agent`",
+            "",
+            "> *부족한 자료*",
+            "> • 로그: 에이전트 조회 실패",
+            "",
+            "_global.amazon.nova-2-lite-v1:0 · 입력 13,890 / 출력 346 토큰_",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("severity", "icon"), [("critical", "🚨"), ("warning", "⚠️"), ("info", "📢"), ("none", "⚪")]
+)
+def test_severity_icon(severity, icon):
+    text = build_message([make_alert(severity=severity)], ANALYSIS, None, None)
+
+    assert text.startswith(f"{icon} *[AI 분석]")
+
+
+def test_empty_sections_are_left_out():
+    analysis = ANALYSIS.model_copy(update={"evidence": [], "commands": [], "missing": []})
+
+    text = build_message([make_alert()], analysis, None, None)
+
+    assert "*근거*" not in text and "*확인 명령어*" not in text and "*부족한 자료*" not in text
+    assert text.splitlines()[-1] == "> 조회 범위에서는 조건을 넘지 않음"
 
 
 def test_trailing_period_in_description_is_removed():
     analysis = ANALYSIS.model_copy(update={"commands": [Command(description="메모리를 확인합니다.", command="free -m")]})
 
-    text = build_message([make_alert()], analysis, None, None, GRAFANA)
+    text = build_message([make_alert()], analysis, None, None)
 
-    assert "• 메모리를 확인합니다: `free -m`" in text
+    assert "> • 메모리를 확인합니다\n>   `free -m`" in text
 
 
 def test_failure_message_keeps_alert_summary():
-    text = build_message([make_alert()], None, "ReadTimeoutError: timed out", BEDROCK, GRAFANA)
+    text = build_message([make_alert()], None, "ReadTimeoutError: timed out", BEDROCK)
 
     assert "*[AI 분석] NodeMemoryHigh · os-cmp2*" in text
-    assert "*AI 분석 실패* (ReadTimeoutError: timed out)" in text
-    assert "알람 요약: 메모리 사용률 90% 초과" in text
+    assert "> *AI 분석 실패* (ReadTimeoutError: timed out)\n> 알람 요약: 메모리 사용률 90% 초과" in text
     assert "원인 후보" not in text
 
 
 def test_failure_before_bedrock_has_no_token_footer():
-    text = build_message([make_alert()], None, "내부 오류: RuntimeError", None, GRAFANA)
+    text = build_message([make_alert()], None, "내부 오류: RuntimeError", None)
 
     assert "토큰" not in text
 
 
 def test_several_alerts_show_count():
-    text = build_message([make_alert("os-cmp1"), make_alert("os-cmp2"), make_alert("os-ctl1")], ANALYSIS, None, None, GRAFANA)
+    text = build_message([make_alert("os-cmp1"), make_alert("os-cmp2"), make_alert("os-ctl1")], ANALYSIS, None, None)
 
     assert "*[AI 분석] NodeMemoryHigh · os-cmp1 외 2건*" in text
 
@@ -88,10 +117,10 @@ def test_target_falls_back_to_pod():
         starts_at=datetime(2026, 12, 9, 1, 53, tzinfo=UTC),
     )
 
-    text = build_message([alert], ANALYSIS, None, None, GRAFANA)
+    text = build_message([alert], ANALYSIS, None, None)
 
     assert "· collector-7d9f*" in text
-    assert "심각도: -" in text
+    assert "심각도 : -" in text and text.startswith("⚪")
 
 
 def test_special_characters_are_escaped():
@@ -102,7 +131,7 @@ def test_special_characters_are_escaped():
         }
     )
 
-    text = build_message([make_alert()], analysis, None, None, GRAFANA)
+    text = build_message([make_alert()], analysis, None, None)
 
     # <!channel> 같은 전체 알림 멘션이 동작하지 않아야 한다
     assert "&lt;!channel&gt; 경고 &amp; 테스트" in text
@@ -186,3 +215,48 @@ def test_update_sends_channel_ts_and_text(client):
 def test_update_error_is_reported(client):
     respx.post(UPDATE_URL).respond(json={"ok": False, "error": "message_not_found"})
     assert update_message(client, "xoxb-test-token", "C0TEST", "111.222", "글").error == "message_not_found"
+
+
+# ---------- 2단계: 하단의 분석 방식 표시 ----------
+
+HOLMES = HolmesResult(text="{}", tool_calls=8, input_tokens=69986, output_tokens=2130)
+
+
+def test_basic_mode_footer_is_unchanged():
+    # holmes·fallback_reason이 없으면(basic 모드) 하단은 모델·토큰만 나온다 (Holmes 표시 없음)
+    assert build_message([make_alert()], ANALYSIS, None, BEDROCK, holmes=None, fallback_reason=None) == build_message(
+        [make_alert()], ANALYSIS, None, BEDROCK
+    )
+
+
+def test_holmes_footer_shows_tool_calls_and_tokens():
+    text = build_message([make_alert()], ANALYSIS, None, None, holmes=HOLMES)
+
+    assert text.endswith("_Holmes 조사 · 도구 8회 · 입력 69,986 / 출력 2,130 토큰_")
+
+
+def test_holmes_footer_without_tokens():
+    text = build_message([make_alert()], ANALYSIS, None, None, holmes=HolmesResult(text="{}", tool_calls=0))
+
+    assert text.endswith("_Holmes 조사 · 도구 0회_")
+
+
+def test_fallback_footer_shows_reason_and_basic_model():
+    failed = HolmesResult(text=None, error="시간 초과 (180초)")
+
+    text = build_message([make_alert()], ANALYSIS, None, BEDROCK, holmes=failed, fallback_reason="시간 초과 (180초)")
+
+    assert text.endswith(
+        "_Holmes 실패(시간 초과 (180초)) → 기본 분석 · global.amazon.nova-2-lite-v1:0 · 입력 13,890 / 출력 346 토큰_"
+    )
+
+
+def test_fallback_footer_shortens_and_escapes_reason():
+    reason = "HTTP 500: <litellm> " + "x" * 100
+
+    text = build_message([make_alert()], None, "내부 오류: RuntimeError", None, fallback_reason=reason)
+
+    footer = text.splitlines()[-1]
+    assert footer.startswith("_Holmes 실패(HTTP 500: &lt;litellm&gt; xxx")
+    assert "…) → 기본 분석_" in footer
+    assert "x" * 60 not in footer

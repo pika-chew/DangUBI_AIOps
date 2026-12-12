@@ -12,6 +12,7 @@ from app import pipeline
 from app.bedrock import get_system_prompt
 from app.config import get_settings
 from app.dedup import get_dedup_store
+from app.holmes_client import get_holmes_prompt
 from app.logging_setup import configure_logging
 from app.masking import get_masker
 from app.models import WebhookPayload
@@ -28,11 +29,21 @@ async def lifespan(app: FastAPI):
     masker = get_masker()
     # 시스템 프롬프트 파일이 없거나 비어 있어도 여기서 멈춘다
     get_system_prompt()
+    # holmes 모드면 Holmes 조사 지시문도 확인한다 (1단계 방식은 비상용으로 함께 쓰므로 위 프롬프트도 필요하다)
+    if settings.analysis_mode == "holmes":
+        get_holmes_prompt()
     # 중복 방지 DB를 만든다. 데이터 폴더(DATA_DIR)에 쓸 수 없으면 여기서 멈춘다 (볼륨 권한 문제를 바로 알 수 있게)
     dedup = get_dedup_store()
     logger.info(
         "ai-analyzer started",
-        extra={"fields": {"model": settings.bedrock_model_id, "masking_rules": len(masker.rules), "dedup_db": str(dedup.path)}},
+        extra={
+            "fields": {
+                "analysis_mode": settings.analysis_mode,
+                "model": settings.bedrock_model_id,
+                "masking_rules": len(masker.rules),
+                "dedup_db": str(dedup.path),
+            }
+        },
     )
     yield
 
