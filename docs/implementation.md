@@ -402,9 +402,23 @@ Claude Code는 체크리스트와 IAM 정책 JSON만 작성한다.
 5. 로그: Holmes 호출 결과(성공·실패 사유, 소요 시간, 도구 호출 수, 토큰 수)
 6. 테스트: Holmes 응답 모의 객체로 정상, 시간 초과, 형식 오류, 쓰기 명령 포함 경우를 각각 확인하고, `basic` 모드가 Holmes를 부르지 않는지 확인
 
+**결정 (2026-12-12)**
+- `ANALYSIS_MODE` 코드 기본값은 `basic`. Holmes 배포(2-6) 전에 이 이미지가 VM에 올라가도 동작이 바뀌지 않게 하고, 운영은 infra env 파일에서 `holmes`로 켠다. `holmes` 모드는 `HOLMES_API_KEY`가 없으면 시작하지 않는다
+- Holmes에 보내는 질문 글(알람 + 런북)도 에이전트가 마스킹한다. LiteLLM이 Bedrock 요청을 마스킹하지만, Holmes 자체 로그에 원문이 남지 않게 하는 이중 방어다
+- `response_format`(JSON 강제)은 쓰지 않는다. 검사기(`parse_analysis`)가 앞뒤 설명 문장이 붙은 답에서도 JSON을 꺼낸다. Bedrock의 JSON 강제는 내부적으로 도구 호출을 써서 Holmes의 도구 호출과 섞일 수 있다. 2-5에서 형식 오류가 실제로 나오면 다시 본다
+- Holmes 답은 데이터 조회 도구 성공이 0회면 확신도를 "낮음"으로 내린다 (1단계의 "자료 없으면 낮음"과 같은 규칙). TodoWrite(조사 할 일 메모)는 조회 횟수에서 뺀다
+- Slack 하단에 Holmes 성공 시 모델 이름은 넣지 않는다. Holmes 응답에 모델 이름이 없고, LiteLLM 뒤의 모델은 infra 설정이 정한다
+
 **완료 조건**
-- `pytest` 통과 (Holmes, Bedrock, Slack 모두 모의)
-- `ANALYSIS_MODE=basic`에서 1단계와 같은 메시지가 나온다
+- [x] `pytest` 통과 (Holmes, Bedrock, Slack 모두 모의)
+- [x] `ANALYSIS_MODE=basic`에서 1단계와 같은 메시지가 나온다
+
+**결과:** 2026-12-12 완료
+- `pytest` 295개 통과 (2-4에서 39개 추가: 설정 4, Holmes 클라이언트 16, 파이프라인 14, Slack 하단 5)
+- `app/holmes_client.py`: 질문 글 만들기, `POST /api/chat` 1회(연결 5초·응답 `HOLMES_TIMEOUT_SECONDS`), 답·데이터 도구 수·조사 전체 토큰 합계 추출. 실패는 예외 없이 사유로 돌려준다 (시간 초과, 연결 실패, 401, HTTP 오류, 응답 형식 오류)
+- `pipeline.py`: holmes 모드에서 Holmes → 검사 → 실패 시 기본 분석 전환. Holmes 쪽 예상 못 한 오류도 전환 사유로 처리
+- Slack 하단: `Holmes 조사 · 도구 N회 · 입력 … / 출력 … 토큰` / `Holmes 실패(사유) → 기본 분석 · <모델> · …` / basic은 1단계와 같음 (테스트로 글자 단위 비교)
+- `holmes/ask_local.py`도 같은 `holmes_client` 코드를 쓴다. 실제 Holmes와 함께 돌리는 확인은 2-5에서 한다
 
 #### 2-5. 로컬 통합 테스트
 

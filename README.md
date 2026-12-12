@@ -18,6 +18,20 @@ Alertmanager ──POST /webhook──▶ ai-analyzer (응답은 바로 200, 분
    6. Slack chat.postMessage (분석에 실패해도 "AI 분석 실패(사유)"로 올린다)
 ```
 
+**2단계 (`ANALYSIS_MODE=holmes`)** — 1~5 대신 Holmes에 조사를 맡긴다. 실패하면 위 1~5(기본 분석)로 전환한다.
+
+```
+   0. 중복 확인 (같음)
+   1. 질문 글(알람 내용 + 런북) 만들기 → 마스킹
+   2. Holmes POST /api/chat 1회 ── Holmes가 LiteLLM(마스킹) → Bedrock과 여러 번 주고받으며
+                                    Prometheus·Loki를 직접 조회한다 (에이전트는 최종 답만 기다림)
+   3. 답 검사 (1단계와 같음)
+      └ 호출 실패 · 시간 초과(HOLMES_TIMEOUT_SECONDS) · 검사 실패 → 기본 분석(1단계 1~5)으로 전환
+   4. Slack 전송. 하단에 "Holmes 조사 · 도구 N회" 또는 "Holmes 실패(사유) → 기본 분석"
+```
+
+기본값은 `ANALYSIS_MODE=basic`(1단계 방식만)이다. 운영에서는 infra env 파일이 `holmes`로 켠다.
+
 `ai_analyze="true"` 라벨이 붙은 **firing** 알람만 분석한다. resolved는 무시한다.
 
 ## 폴더 구조
@@ -54,6 +68,7 @@ Copy-Item .env.example .env
 - `SLACK_BOT_TOKEN`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`: 시크릿. 다른 곳에 붙여 넣지 않는다.
 - `PROMETHEUS_URL`, `LOKI_URL`: 로컬에서는 모니터링 VM에 닿는 주소(SSH 터널 등)로 바꾼다. 닿지 않아도 앱은 돌고, 메시지에 "에이전트 조회 실패"로 표시된다.
 - `DATA_DIR=./data`: 중복 방지 DB 위치. 비우면 기본값 `/data`가 되어 Windows에서는 `C:\data`에 생긴다.
+- (2단계) `ANALYSIS_MODE=holmes`로 시험하려면 `HOLMES_URL=http://127.0.0.1:5050`과 `HOLMES_API_KEY`(Holmes 컨테이너와 같은 값)를 넣고 아래 "Holmes 로컬 테스트"로 Holmes를 먼저 띄운다. `holmes` 모드인데 `HOLMES_API_KEY`가 없으면 시작하지 않는다.
 
 ```powershell
 .venv\Scripts\python.exe -m uvicorn app.main:app --port 8000 --log-config config/uvicorn-logging.json
@@ -179,8 +194,8 @@ docker exec dangubi-holmes-local-holmes-1 env | Select-String "^AWS_"
 docker compose -f holmes/docker-compose.local.yaml down
 ```
 
-`ask_local.py`는 2-4에서 에이전트가 보낼 것과 같은 모양(지시문 + 환경 설명 + 알람 + 런북)으로 보내고,
-답을 1단계와 같은 검사(`parse_analysis`)로 확인한 뒤 호출된 도구, 소요 시간, 사용량(`metadata`)을 출력한다.
+`ask_local.py`는 에이전트와 같은 코드(`app/holmes_client.py`)로 보내고(지시문 + 환경 설명 + 알람 + 런북),
+답을 1단계와 같은 검사(`parse_analysis`)로 확인한 뒤 호출된 도구, 소요 시간, 토큰을 출력한다. 에이전트 설정(`.env`)은 필요 없다.
 
 ## CI/CD (Jenkins)
 
@@ -205,3 +220,6 @@ docker compose -f holmes/docker-compose.local.yaml down
 
 모든 로그는 JSON 한 줄로 stdout에 남는다 → journald → Alloy → Loki. Grafana에서 `{container="ai-analyzer"} | json`으로 본다.
 시크릿과 마스킹 전 로그 원문은 로그에 남기지 않는다.
+
+2단계 로그: `holmes called`(소요 시간, 도구 수·이름, 토큰, 실패 사유), `analysis fallback`(기본 분석 전환 사유),
+`analysis parsed`의 `method`(holmes/basic). Holmes에 보낸 질문 원문과 도구 결과는 남기지 않는다.
