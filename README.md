@@ -197,6 +197,78 @@ docker compose -f holmes/docker-compose.local.yaml down
 `ask_local.py`는 에이전트와 같은 코드(`app/holmes_client.py`)로 보내고(지시문 + 환경 설명 + 알람 + 런북),
 답을 1단계와 같은 검사(`parse_analysis`)로 확인한 뒤 호출된 도구, 소요 시간, 토큰을 출력한다. 에이전트 설정(`.env`)은 필요 없다.
 
+## 에이전트 + Holmes 통합 테스트 (2단계)
+
+위 "Holmes 로컬 테스트"의 1·2단계(터널, compose)를 띄운 상태에서, **에이전트를 거쳐** 알람 → Holmes 조사 → Slack 전송까지 운영과 같은 흐름으로 확인한다.
+알람 신호만 Alertmanager 대신 직접 보내고, 조회(Prometheus·Loki), 분석(Bedrock), 전송(Slack)은 모두 실제로 일어난다.
+
+**1. `.env`** (테스트 동안만. Slack은 AI 채널이 아닌 **테스트 채널**로)
+
+```
+SLACK_CHANNEL_ID=<테스트 채널 ID>
+ANALYSIS_MODE=holmes
+HOLMES_URL=http://127.0.0.1:5050
+HOLMES_API_KEY=<compose 띄울 때 넣은 값과 같게>
+PROMETHEUS_URL=http://localhost:9090
+LOKI_URL=http://localhost:3100
+```
+
+- `HOLMES_API_KEY`는 어디서 발급받는 키가 아니라 **직접 정하는 비밀번호**다. Holmes 컨테이너와 `.env`에 같은 값만 넣으면 된다.
+  다르면 Holmes가 401을 돌려주고 매번 기본 분석으로 넘어간다. compose를 띄운 창에서 `.env` 값을 그대로 쓰려면:
+
+  ```powershell
+  $env:HOLMES_API_KEY = ((Select-String -Path .env -Pattern '^HOLMES_API_KEY=(.*)').Matches[0].Groups[1].Value).Trim()
+  docker compose -f holmes/docker-compose.local.yaml up -d
+  ```
+
+- 기본 분석(Nova)은 `.env`의 AWS 키를 쓴다. 대체 경로가 동작하려면 이 키로 Nova 2 Lite를 호출할 수 있어야 한다.
+
+**2. 에이전트 실행** (새 PowerShell 창)
+
+```powershell
+# 모드마다 중복 방지 DB를 따로 쓴다. 같은 폴더면 두 번째로 보낸 같은 알람이 "반복"으로 처리돼 분석하지 않는다
+$env:DATA_DIR = ".\data-holmes"
+.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000 --log-config config/uvicorn-logging.json
+```
+
+시작 로그의 `"analysis_mode": "holmes"`를 확인한다.
+1단계 방식과 나란히 비교하려면 다른 창에서 `$env:ANALYSIS_MODE = "basic"`, `$env:DATA_DIR = ".\data-basic"`으로 `--port 8001`에 하나 더 띄운다 (환경 변수가 `.env`보다 우선한다).
+
+**3. 알람 보내기**
+
+과거에 실제로 울린 알람을 같은 라벨로 보내면 정답을 알고 비교할 수 있다. Holmes는 알람의 `startsAt` 기준으로 조회하므로 지난 알람도 된다(보존 기간 안).
+
+```powershell
+curl.exe -s -X POST http://127.0.0.1:8000/webhook -H "Content-Type: application/json" --data-binary "@<알람 JSON>"
+```
+
+- 알람마다 `groupKey`를 다르게 둔다. 같은 `groupKey`는 반복으로 처리된다.
+- 1건에 20~40초, 약 $0.04~0.12(Haiku 4.5)가 든다. 기본 분석은 2~4초, 0.1센트 미만이다.
+
+에이전트 로그에서 볼 것:
+
+| 로그 | 의미 |
+|---|---|
+| `holmes called` | 조사 시간, 호출한 도구 이름·횟수(실패 수), 토큰. `error`가 있으면 Holmes 실패 |
+| `analysis parsed` (`method: holmes`) | Holmes 답이 형식 검사를 통과함. 확신도, 걸러낸 명령어 수 |
+| `analysis unparsed` | 답이 형식 검사에서 떨어짐. 실패 이유(`detail`)와 답의 앞뒤 200자 |
+| `analysis fallback` | Holmes 실패 → 기본 분석으로 전환. `reason`이 Slack 꼬리말에도 나온다 |
+| `slack posted` | 전송 결과 |
+
+**4. 대체 경로 확인** (Holmes가 죽어도 알람이 빠지지 않는지)
+
+```powershell
+docker stop dangubi-holmes-local-holmes-1     # → reason "연결 실패: ConnectError" (2초 안)
+docker start dangubi-holmes-local-holmes-1
+
+docker stop dangubi-holmes-local-litellm-1    # → reason "HTTP 500: litellm.InternalServerError ..." (Holmes가 다시 시도해 15~20초)
+docker start dangubi-holmes-local-litellm-1
+```
+
+멈춘 상태에서 아직 보내지 않은 `groupKey`의 알람을 하나씩 보내면, 두 경우 모두 꼬리말이 "Holmes 실패(...) → 기본 분석"인 메시지가 와야 한다.
+
+끝나면 에이전트 창을 `Ctrl+C`로 멈추고, compose를 띄운 창에서 `docker compose -f holmes/docker-compose.local.yaml down`, `.env`의 채널과 모드를 되돌린다.
+
 ## CI/CD (Jenkins)
 
 [Jenkinsfile](Jenkinsfile) — Multibranch Pipeline. 작업 브랜치 → `main` PR로 머지한다.
