@@ -1,5 +1,6 @@
 # HolmesGPT 설정 (로컬 테스트용 원본, HolmesGPT 0.49.0 기준)
-# 운영용은 2-6에서 infra 레포의 Ansible 템플릿으로 옮긴다. 그때 주소만 서비스 이름으로 바뀐다.
+# 운영용은 infra 레포 ansible/roles/monitoring/templates/holmes-config.yaml.j2 (2-6).
+# 다른 점은 Prometheus·Loki 주소(서비스 이름)와 max_steps 변수뿐이다. 도구 설정을 바꾸면 두 파일을 함께 고친다.
 #
 # 모델 주소와 키는 이 파일에 넣지 않고 환경 변수로 준다 (키를 파일에 남기지 않기 위해).
 #   OPENAI_API_BASE = LiteLLM 프록시 주소, OPENAI_API_KEY = LiteLLM 마스터 키
