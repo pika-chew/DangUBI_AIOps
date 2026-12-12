@@ -529,3 +529,26 @@ def test_both_paths_failing_still_posts_to_slack(holmes_mode, mock_sources, monk
     assert outcome.analysis is None and outcome.error
     assert outcome.fallback_reason == "시간 초과 (180초)"
     assert len(slack_posts) == 1 and "AI 분석 실패" in slack_posts[0]["text"]
+
+
+def test_slack_footer_shows_holmes_investigation(holmes_mode, holmes, bedrock, slack_posts):
+    run([make_alert("os-cmp1")])
+
+    assert slack_posts[0]["text"].endswith("_Holmes 조사 · 도구 5회 · 입력 69,986 / 출력 2,130 토큰_")
+
+
+def test_slack_footer_shows_fallback(holmes_mode, mock_sources, bedrock, monkeypatch, slack_posts):
+    monkeypatch.setattr(pipeline, "investigate", FakeHolmes(result=holmes_result(text=None, error="시간 초과 (180초)")))
+
+    run([make_alert("os-cmp1")])
+
+    assert slack_posts[0]["text"].endswith(
+        "_Holmes 실패(시간 초과 (180초)) → 기본 분석 · global.amazon.nova-2-lite-v1:0 · 입력 900 / 출력 120 토큰_"
+    )
+
+
+def test_slack_footer_in_basic_mode_is_unchanged(required_env, mock_sources, bedrock, slack_posts):
+    run([make_alert("os-cmp1")])
+
+    assert slack_posts[0]["text"].endswith("_global.amazon.nova-2-lite-v1:0 · 입력 900 / 출력 120 토큰_")
+    assert "Holmes" not in slack_posts[0]["text"]

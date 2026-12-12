@@ -155,7 +155,15 @@ def _notify(group_key: str, alerts: list[Alert], outcome: AnalysisOutcome) -> tu
     text = ""
     try:
         settings = get_settings()
-        text = build_message(alerts, outcome.analysis, outcome.error, outcome.bedrock, settings.grafana_external_url)
+        text = build_message(
+            alerts,
+            outcome.analysis,
+            outcome.error,
+            outcome.bedrock,
+            settings.grafana_external_url,
+            holmes=outcome.holmes,
+            fallback_reason=outcome.fallback_reason,
+        )
         result = post_message(
             get_slack_client(), settings.slack_bot_token.get_secret_value(), settings.slack_channel_id, text
         )

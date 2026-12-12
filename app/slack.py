@@ -15,6 +15,7 @@ import httpx
 
 from app.analysis import Analysis
 from app.bedrock import BedrockResult
+from app.holmes_client import HolmesResult
 from app.models import Alert
 from app.prompt import KST
 
@@ -26,6 +27,8 @@ MAX_TEXT_CHARS = 30_000
 TARGET_LABELS = ("instance", "node", "pod", "container", "job")
 # 4단계(보조 경로)가 생기기 전까지는 모두 기본 경로(Alertmanager 알람)다
 ROUTE_DEFAULT = "기본 경로"
+# 하단의 "Holmes 실패(사유)"에 넣을 사유 최대 길이 (긴 오류 문구로 하단이 길어지지 않게)
+MAX_FALLBACK_REASON_CHARS = 60
 
 
 @lru_cache
@@ -48,7 +51,10 @@ def build_message(
     error: str | None,
     bedrock: BedrockResult | None,
     grafana_url: str,
+    holmes: HolmesResult | None = None,
+    fallback_reason: str | None = None,
 ) -> str:
+    """holmes·fallback_reason은 2단계 표시용이다. 둘 다 없으면(basic 모드) 1단계와 같은 메시지가 나온다."""
     lines = _header(alerts)
     lines.append("")
     if analysis is not None:
@@ -57,10 +63,9 @@ def build_message(
         lines += _failure_body(alerts, error)
     lines.append("")
     lines.append(f"링크: <{grafana_url}|Grafana>")
-    if bedrock is not None and (bedrock.input_tokens or bedrock.output_tokens):
-        lines.append(
-            f"_{_escape(bedrock.model_id)} · 입력 {bedrock.input_tokens:,} / 출력 {bedrock.output_tokens:,} 토큰_"
-        )
+    footer = _footer(bedrock, holmes, fallback_reason)
+    if footer:
+        lines.append(f"_{footer}_")
     return "\n".join(lines)[:MAX_TEXT_CHARS]
 
 
@@ -149,6 +154,36 @@ def _failure_body(alerts: list[Alert], error: str | None) -> list[str]:
     if summary:
         lines.append(f"알람 요약: {_escape(summary[:500])}")
     return lines
+
+
+def _footer(bedrock: BedrockResult | None, holmes: HolmesResult | None, fallback_reason: str | None) -> str:
+    """메시지 하단: 분석 방식, 모델, 토큰 수 (지시서 4.3).
+
+    - Holmes 조사: "Holmes 조사 · 도구 N회 · 입력 … / 출력 … 토큰"
+    - 전환: "Holmes 실패(사유) → 기본 분석 · <모델> · 입력 … / 출력 … 토큰"
+    - basic 모드: "<모델> · 입력 … / 출력 … 토큰" (1단계와 같다)
+    """
+    parts = []
+    if fallback_reason:
+        parts.append(f"Holmes 실패({_escape(_shorten(fallback_reason, MAX_FALLBACK_REASON_CHARS))}) → 기본 분석")
+    elif holmes is not None:
+        # Holmes는 모델 이름을 돌려주지 않는다 (LiteLLM 뒤의 모델은 infra 설정이 정한다)
+        parts.append(f"Holmes 조사 · 도구 {holmes.tool_calls}회")
+        if holmes.input_tokens or holmes.output_tokens:
+            parts.append(_tokens(holmes.input_tokens, holmes.output_tokens))
+        return " · ".join(parts)
+
+    if bedrock is not None and (bedrock.input_tokens or bedrock.output_tokens):
+        parts += [_escape(bedrock.model_id), _tokens(bedrock.input_tokens, bedrock.output_tokens)]
+    return " · ".join(parts)
+
+
+def _tokens(input_tokens: int, output_tokens: int) -> str:
+    return f"입력 {input_tokens:,} / 출력 {output_tokens:,} 토큰"
+
+
+def _shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _target(alert: Alert) -> str:

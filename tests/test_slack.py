@@ -7,6 +7,7 @@ import respx
 
 from app.analysis import Analysis, Command
 from app.bedrock import BedrockResult
+from app.holmes_client import HolmesResult
 from app.models import Alert
 from app.slack import build_message, post_message, update_message, with_repeat_footer
 
@@ -186,3 +187,48 @@ def test_update_sends_channel_ts_and_text(client):
 def test_update_error_is_reported(client):
     respx.post(UPDATE_URL).respond(json={"ok": False, "error": "message_not_found"})
     assert update_message(client, "xoxb-test-token", "C0TEST", "111.222", "글").error == "message_not_found"
+
+
+# ---------- 2단계: 하단의 분석 방식 표시 ----------
+
+HOLMES = HolmesResult(text="{}", tool_calls=8, input_tokens=69986, output_tokens=2130)
+
+
+def test_basic_mode_footer_is_unchanged():
+    # holmes·fallback_reason을 안 넘기면(basic 모드) 1단계 메시지와 글자 하나까지 같다
+    assert build_message([make_alert()], ANALYSIS, None, BEDROCK, GRAFANA, holmes=None, fallback_reason=None) == build_message(
+        [make_alert()], ANALYSIS, None, BEDROCK, GRAFANA
+    )
+
+
+def test_holmes_footer_shows_tool_calls_and_tokens():
+    text = build_message([make_alert()], ANALYSIS, None, None, GRAFANA, holmes=HOLMES)
+
+    assert text.endswith("_Holmes 조사 · 도구 8회 · 입력 69,986 / 출력 2,130 토큰_")
+
+
+def test_holmes_footer_without_tokens():
+    text = build_message([make_alert()], ANALYSIS, None, None, GRAFANA, holmes=HolmesResult(text="{}", tool_calls=0))
+
+    assert text.endswith("_Holmes 조사 · 도구 0회_")
+
+
+def test_fallback_footer_shows_reason_and_basic_model():
+    failed = HolmesResult(text=None, error="시간 초과 (180초)")
+
+    text = build_message([make_alert()], ANALYSIS, None, BEDROCK, GRAFANA, holmes=failed, fallback_reason="시간 초과 (180초)")
+
+    assert text.endswith(
+        "_Holmes 실패(시간 초과 (180초)) → 기본 분석 · global.amazon.nova-2-lite-v1:0 · 입력 13,890 / 출력 346 토큰_"
+    )
+
+
+def test_fallback_footer_shortens_and_escapes_reason():
+    reason = "HTTP 500: <litellm> " + "x" * 100
+
+    text = build_message([make_alert()], None, "내부 오류: RuntimeError", None, GRAFANA, fallback_reason=reason)
+
+    footer = text.splitlines()[-1]
+    assert footer.startswith("_Holmes 실패(HTTP 500: &lt;litellm&gt; xxx")
+    assert "…) → 기본 분석_" in footer
+    assert "x" * 60 not in footer
