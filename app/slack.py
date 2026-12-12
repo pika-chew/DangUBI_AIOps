@@ -24,8 +24,10 @@ SLACK_API = "https://slack.com/api"
 HTTP_TIMEOUT_SECONDS = 10
 # Slack 메시지 글자 수 한도(4만 자)보다 넉넉히 작게
 MAX_TEXT_CHARS = 30_000
-# 대상 이름으로 쓸 라벨 (앞에서부터 처음 있는 값)
-TARGET_LABELS = ("instance", "node", "pod", "container", "job")
+# 대상 이름으로 쓸 라벨 (앞에서부터 처음 있는 값).
+# K8s 알람은 instance가 수집기 주소(kube-state-metrics...)라서 의미가 없으므로 K8s 객체 이름을 먼저 쓴다
+K8S_OBJECT_LABELS = ("pod", "deployment", "statefulset", "daemonset", "persistentvolumeclaim", "job_name", "cronjob")
+HOST_LABELS = ("node", "instance", "job")
 # 4단계(보조 경로)가 생기기 전까지는 모두 기본 경로(Alertmanager 알람)다
 ROUTE_DEFAULT = "기본 경로"
 # 심각도 표시 (알람 라벨 severity). 목록에 없는 값은 흰 원
@@ -200,10 +202,14 @@ def _shorten(text: str, limit: int) -> str:
 
 
 def _target(alert: Alert) -> str:
-    for name in TARGET_LABELS:
-        if alert.labels.get(name):
-            return alert.labels[name]
-    return "-"
+    """K8s 객체면 "namespace/이름", 아니면 노드·서버 이름."""
+    labels = alert.labels
+    namespace = labels.get("namespace")
+    obj = next((labels[name] for name in K8S_OBJECT_LABELS if labels.get(name)), None)
+    if obj:
+        return f"{namespace}/{obj}" if namespace else obj
+    host = next((labels[name] for name in HOST_LABELS if labels.get(name)), None)
+    return host or namespace or "-"
 
 
 def _escape(text: str) -> str:

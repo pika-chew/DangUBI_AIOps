@@ -217,6 +217,22 @@ def test_format_error_becomes_outcome_error(required_env, mock_sources, monkeypa
     assert outcome.bedrock.output_tokens == 120
 
 
+def test_format_error_logs_answer_snippet(required_env, mock_sources, monkeypatch, caplog):
+    text = "가" * 300 + " 끝"
+    monkeypatch.setattr(pipeline, "get_bedrock_client", lambda: FakeBedrock(text=text))
+    caplog.set_level(logging.INFO)
+
+    run([make_alert("os-cmp1")])
+
+    # 원문 전체가 아니라 앞뒤 일부만 남긴다
+    fields = fields_of(caplog, "analysis unparsed")[0]
+    assert fields["method"] == "basic"
+    assert fields["detail"] == "중괄호 없음"
+    assert fields["answer_chars"] == 302
+    assert fields["head"] == "가" * pipeline.UNPARSED_SNIPPET_CHARS
+    assert fields["tail"].endswith(" 끝") and len(fields["tail"]) == pipeline.UNPARSED_SNIPPET_CHARS
+
+
 def test_success_is_posted_to_slack(required_env, mock_sources, bedrock, slack_posts):
     outcome = run([make_alert("os-cmp1")])
 
@@ -483,6 +499,19 @@ def test_holmes_failure_falls_back_to_basic(holmes_mode, mock_sources, bedrock, 
     assert outcome.fallback_reason == reason
     assert outcome.holmes is result
     assert fields_of(caplog, "analysis fallback")[-1]["reason"] == reason
+
+
+def test_holmes_format_error_logs_answer_snippet(holmes_mode, mock_sources, bedrock, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    text = '조사 결과입니다. {"cause": "grep a\\|b"}'
+    monkeypatch.setattr(pipeline, "investigate", FakeHolmes(result=holmes_result(text=text)))
+
+    run([make_alert("os-cmp1")])
+
+    fields = fields_of(caplog, "analysis unparsed")[0]
+    assert fields["method"] == "holmes"
+    assert fields["detail"].startswith("Invalid \\escape")
+    assert (fields["head"], fields["tail"]) == (text, "")  # 짧은 답은 앞부분에 전부 들어간다
 
 
 def test_holmes_crash_falls_back_to_basic(holmes_mode, mock_sources, bedrock, monkeypatch, caplog):

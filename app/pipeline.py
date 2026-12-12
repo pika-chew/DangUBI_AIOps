@@ -236,6 +236,7 @@ def _investigate(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
 
     parsed = parse_analysis(result.text)
     if parsed.error:
+        _log_unparsed(group_key, "holmes", result.text, parsed)
         outcome.error = parsed.error
         return outcome
 
@@ -280,6 +281,7 @@ def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
 
     parsed = parse_analysis(result.text)
     if parsed.error:
+        _log_unparsed(group_key, "basic", result.text, parsed)
         return AnalysisOutcome(group=group, error=parsed.error, bedrock=result, masked=masked)
 
     # 프롬프트로 지시해도 모델이 자료 없이 "높음"을 줄 때가 있다(실제로 확인함).
@@ -295,6 +297,28 @@ def _analyze(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
 
     _log_parsed(group_key, "basic", parsed, confidence_capped)
     return AnalysisOutcome(group=group, analysis=parsed.analysis, bedrock=result, masked=masked)
+
+
+# 형식이 깨진 답의 원인을 볼 수 있게 남기는 앞뒤 길이 (원문 전체는 남기지 않는다)
+UNPARSED_SNIPPET_CHARS = 200
+
+
+def _log_unparsed(group_key: str, method: str, text: str, parsed: ParseResult) -> None:
+    """형식 검사에 떨어진 답의 앞뒤 일부와 실패 위치를 남긴다. 답은 마스킹된 자료로 만든 글이다."""
+    logger.warning(
+        "analysis unparsed",
+        extra={
+            "fields": {
+                "group_key": group_key,
+                "method": method,
+                "error": parsed.error,
+                "detail": parsed.detail,
+                "answer_chars": len(text),
+                "head": text[:UNPARSED_SNIPPET_CHARS],
+                "tail": text[-UNPARSED_SNIPPET_CHARS:] if len(text) > UNPARSED_SNIPPET_CHARS else "",
+            }
+        },
+    )
 
 
 def _log_parsed(group_key: str, method: str, parsed: ParseResult, confidence_capped: bool) -> None:
