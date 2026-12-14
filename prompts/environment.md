@@ -21,8 +21,10 @@
 
 | 알람 | 값의 의미 | 울리는 조건 |
 | --- | --- | --- |
-| NodeDiskAlmostFull | 파일시스템의 남은 공간 % (node_filesystem_avail_bytes / node_filesystem_size_bytes × 100) | 남은 공간 15% 미만 |
-| NodeDiskCritical | 같음 | 남은 공간 5% 미만 |
+| NodeDiskAlmostFull | 파일시스템의 남은 공간 % (node_filesystem_avail_bytes / node_filesystem_size_bytes × 100) | 남은 공간 15% 미만. 단 물리 노드 루트(/)는 os-ctl* 10%, os-cmp* 7% 미만 |
+| NodeDiskCritical | 같음 | 남은 공간 5% 미만. 단 물리 노드 루트(/)는 os-ctl*·os-cmp* 모두 3% 미만 |
+
+- 물리 노드 루트(/)의 기준이 낮은 이유: cinder·swift 이미지 파일이 /에 미리 할당되어 있어 고정으로 쓰는 양이 큽니다(ctl 약 95G, cmp 약 250G). 이 고정분은 정상이며 줄일 대상이 아닙니다. 고정분을 뺀 실제 가용 용량을 기준으로 하면 위 값이 약 15%·5%에 해당합니다.
 | NodeMemoryHigh | 사용 가능 메모리 % (MemAvailable / MemTotal × 100) | 사용 가능 메모리 10% 미만 |
 
 - 사용률은 100에서 이 값을 뺀 값입니다. (예: 남은 공간 13%는 사용률 87%)
