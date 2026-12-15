@@ -11,3 +11,6 @@ __pycache__/
 data/
 *.db
 *.sqlite3
+
+# 평가 실행 원문 (Holmes 답 전체). 결과 표(md)만 커밋한다
+evals/results/raw/

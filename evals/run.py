@@ -1,0 +1,179 @@
+"""평가 세트 실행: 사례마다 로컬 Holmes에 조사를 시키고 채점해 결과 표를 남긴다 (2-8).
+
+holmes/ask_local.py와 같은 코드(app.holmes_client)로 보낸다. 즉 지금 운영과 같은 지시문·환경 설명·런북으로 조사한다.
+런북·프롬프트·코드·모델을 바꾼 뒤 다시 돌려, 이전 결과 표와 점수를 비교한다.
+
+준비: README "Holmes 로컬 테스트"의 1·2단계(SSH 터널, LiteLLM + Holmes compose)를 띄운다.
+실행 (레포 루트에서, HOLMES_API_KEY 환경 변수 필요):
+    python -m evals.run --label baseline
+    python -m evals.run --label runbook-v1 --repeat 3
+    python -m evals.run --only pending-pg1
+
+비용: 사례 1건에 약 $0.05~0.12 (2-5, 2-7 측정). 6건 × 3회면 약 $1~2.
+
+주의: 사례의 analyzed_at(원래 리포트가 나온 시각)은 아직 질문 글에 넣지 않는다. 운영 코드(build_ask)에
+분석 시각이 없기 때문이다 (2-9에서 추가). 그래서 지금은 Holmes가 "지금" 기준으로 조회하며, 운영에서
+재분석 리포트의 시각이 틀린 상황이 그대로 재현된다.
+"""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+from pydantic import SecretStr
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))  # python evals/run.py로 실행해도 app, evals를 쓰기 위해
+
+from app.bedrock import _read_prompt  # noqa: E402
+from app.holmes_client import PROMPT_FILES, HolmesResult, build_ask, investigate  # noqa: E402
+from evals.case import CASES_DIR, Case, load_cases  # noqa: E402
+from evals.score import CHECK_NAMES, CaseScore, score  # noqa: E402
+
+RESULTS_DIR = REPO / "evals" / "results"
+CHECK_LABELS = {
+    "format": "형식",
+    "times": "시각",
+    "amounts": "용량",
+    "mention": "필수 언급",
+    "forbidden": "금지 표현",
+    "confidence": "확신도",
+    "commands": "명령어",
+}
+MARK = {True: "⭕", False: "❌", None: "–"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="평가 세트 실행")
+    parser.add_argument("--label", required=True, help="결과 파일 이름에 붙일 이름 (예: baseline, runbook-v1)")
+    parser.add_argument("--repeat", type=int, default=1, help="사례마다 몇 번 돌릴지 (같은 사례도 답이 흔들린다)")
+    parser.add_argument("--only", nargs="*", default=[], help="이 id의 사례만")
+    parser.add_argument("--split", choices=["tune", "holdout"], help="이 묶음의 사례만")
+    parser.add_argument("--url", default="http://127.0.0.1:5050")
+    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--max-alerts", type=int, default=3)
+    args = parser.parse_args()
+
+    api_key = os.environ.get("HOLMES_API_KEY")
+    if not api_key:
+        print("HOLMES_API_KEY 환경 변수가 없습니다", file=sys.stderr)
+        return 2
+
+    cases = [
+        case
+        for case in load_cases(sorted(CASES_DIR.glob("*.yaml")))
+        if (not args.only or case.id in args.only) and (not args.split or case.split == args.split)
+    ]
+    if not cases:
+        print("실행할 사례가 없습니다", file=sys.stderr)
+        return 2
+
+    system_prompt = "\n\n".join(_read_prompt(REPO / "prompts" / name) for name in PROMPT_FILES)
+    # investigate()가 쓰는 설정 값만 넘긴다 (ask_local.py와 같은 방식)
+    settings = SimpleNamespace(holmes_url=args.url, holmes_api_key=SecretStr(api_key), holmes_timeout_seconds=args.timeout)
+
+    runs: list[dict] = []
+    with httpx.Client() as client:
+        for case in cases:
+            ask = build_ask(case.to_alerts(), REPO / "runbooks", args.max_alerts)
+            for attempt in range(1, args.repeat + 1):
+                print(f"[{case.id} #{attempt}] 조사 중...", flush=True)
+                result = investigate(client, settings, system_prompt, ask)
+                scored = score(case, result.text, result.error)
+                runs.append({"case": case, "attempt": attempt, "holmes": result, "score": scored})
+                print(f"  {_summary_line(scored, result)}", flush=True)
+
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+    report = RESULTS_DIR / f"{stamp}-{args.label}.md"
+    raw = RESULTS_DIR / "raw" / f"{stamp}-{args.label}.json"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(render_report(args.label, runs), encoding="utf-8")
+    raw.write_text(json.dumps([_raw(run) for run in runs], ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n결과 표: {report.relative_to(REPO)}\n원문(커밋 안 함): {raw.relative_to(REPO)}")
+    return 0
+
+
+def render_report(label: str, runs: list[dict]) -> str:
+    """사례 × 항목 표, 항목별 합계, 실패 이유, 사람이 판정할 원인 문장."""
+    header = ["사례", "회", *(CHECK_LABELS[name] for name in CHECK_NAMES), "도구", "초", "원인 판정"]
+    lines = [
+        f"# 평가 결과: {label}",
+        "",
+        f"- 실행: {datetime.now().strftime('%Y-%m-%d %H:%M')} / 사례 {len({run['case'].id for run in runs})}건, 실행 {len(runs)}회",
+        "- 원인 판정 칸은 사람이 아래 원인 문장과 사례의 정답(truth.summary)을 비교해 ⭕/❌로 채운다",
+        "",
+        "| " + " | ".join(header) + " |",
+        "|" + "---|" * len(header),
+    ]
+    for run in runs:
+        scored: CaseScore = run["score"]
+        holmes: HolmesResult = run["holmes"]
+        marks = [MARK[scored.checks[name].passed] for name in CHECK_NAMES]
+        lines.append(
+            f"| {scored.case_id} | {run['attempt']} | " + " | ".join(marks) + f" | {holmes.tool_calls} | {holmes.latency_ms / 1000:.0f} |  |"
+        )
+
+    totals = []
+    for name in CHECK_NAMES:
+        judged = [run["score"].checks[name].passed for run in runs if run["score"].checks[name].passed is not None]
+        totals.append(f"{sum(judged)}/{len(judged)}" if judged else "–")
+    tokens_in = sum(run["holmes"].input_tokens for run in runs)
+    tokens_cached = sum(run["holmes"].cached_tokens for run in runs)
+    tokens_out = sum(run["holmes"].output_tokens for run in runs)
+    lines += [
+        "| **합계** | | " + " | ".join(totals) + " | | | |",
+        "",
+        f"- 전 항목 통과: {sum(run['score'].passed for run in runs)}/{len(runs)}회",
+        f"- 토큰 합계: 입력 {tokens_in:,} (캐시 {tokens_cached:,}) / 출력 {tokens_out:,}",
+        "",
+        "## 사례별 상세",
+    ]
+    for run in runs:
+        case: Case = run["case"]
+        scored = run["score"]
+        lines += ["", f"### {case.id} #{run['attempt']}", f"- 정답: {case.truth.summary.strip()}"]
+        if scored.error:
+            lines.append(f"- 실패: {scored.error}")
+        else:
+            lines.append(f"- 원인 ({scored.confidence}): {scored.cause}")
+        for name in CHECK_NAMES:
+            check = scored.checks[name]
+            if check.passed is False and check.detail and not scored.error:
+                lines.append(f"- {CHECK_LABELS[name]} ❌ {check.detail}")
+        lines.append(f"- 도구 호출 순서: {', '.join(run['holmes'].tool_names) or '(없음)'}")
+    return "\n".join(lines) + "\n"
+
+
+def _summary_line(scored: CaseScore, holmes: HolmesResult) -> str:
+    if scored.error:
+        return f"실패: {scored.error}"
+    failed = [CHECK_LABELS[name] for name, check in scored.checks.items() if check.passed is False]
+    return f"{'통과' if not failed else '실패: ' + ', '.join(failed)} / 도구 {holmes.tool_calls}회 / {holmes.latency_ms / 1000:.0f}초"
+
+
+def _raw(run: dict) -> dict:
+    holmes: HolmesResult = run["holmes"]
+    scored: CaseScore = run["score"]
+    return {
+        "case": run["case"].id,
+        "attempt": run["attempt"],
+        "text": holmes.text,
+        "error": holmes.error,
+        "tool_names": holmes.tool_names,
+        "tool_calls": holmes.tool_calls,
+        "tool_errors": holmes.tool_errors,
+        "input_tokens": holmes.input_tokens,
+        "cached_tokens": holmes.cached_tokens,
+        "output_tokens": holmes.output_tokens,
+        "latency_ms": holmes.latency_ms,
+        "checks": {name: {"passed": check.passed, "detail": check.detail} for name, check in scored.checks.items()},
+    }
+
+
+if __name__ == "__main__":
+    sys.exit(main())

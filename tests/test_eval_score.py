@@ -1,0 +1,260 @@
+"""평가 세트(evals/)의 사례 파일과 채점 규칙. Holmes는 부르지 않는다."""
+
+import json
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from app.holmes_client import alert_expr
+from evals.case import CASES_DIR, Case, load_case, load_cases
+from evals.score import allowed_times, score
+
+BASE_CASE = {
+    "id": "sample",
+    "title": "예시",
+    "split": "tune",
+    "source": "테스트",
+    "analyzed_at": "2026-12-12T22:55:00Z",
+    "alerts": [
+        {
+            "labels": {"alertname": "NodeDiskAlmostFull", "instance": "os-cmp1"},
+            "startsAt": "2026-12-12T12:18:37Z",  # KST 21:18, 조사 범위 시작 15:18
+            "expr": "node_filesystem_avail_bytes / node_filesystem_size_bytes * 100 < 15",
+        }
+    ],
+    "truth": {
+        "summary": "19:40 감소, 04:01 해제",
+        "events": [{"at": "19:40", "desc": "감소"}, {"at": "04:01", "desc": "해제"}],
+    },
+    "checks": {
+        "must_mention": ["du|디렉터리"],
+        "must_not_mention": ["네트워크\\s*분할"],
+        "confidence_max": "보통",
+        "amounts_gb": [[2.3, 3.1, "감소"], [13.5, 15.0, "해제"]],
+    },
+}
+
+
+def make_case(**checks) -> Case:
+    data = json.loads(json.dumps(BASE_CASE))
+    data["checks"].update(checks)
+    return Case.model_validate(data)
+
+
+def answer(cause="19:40에 약 2.7GB 사용", confidence="보통", evidence=None, missing=None, commands=None) -> str:
+    return json.dumps(
+        {
+            "cause": cause,
+            "confidence": confidence,
+            "evidence": evidence if evidence is not None else ["04:01에 약 14.2GB 해제"],
+            "commands": commands or [],
+            "missing": missing if missing is not None else ["디렉터리별 용량(du)"],
+        },
+        ensure_ascii=False,
+    )
+
+
+# ---------- 사례 파일 ----------
+
+
+def test_all_case_files_load():
+    cases = load_cases()
+
+    assert len(cases) >= 1
+    assert len({case.id for case in cases}) == len(cases)
+
+
+@pytest.mark.parametrize("path", sorted(CASES_DIR.glob("*.yaml")), ids=lambda p: p.stem)
+def test_case_alert_becomes_webhook_alert(path):
+    case = load_case(path)
+
+    for case_alert, alert in zip(case.alerts, case.to_alerts(), strict=True):
+        # 에이전트와 같은 방법(generatorURL의 g0.expr)으로 규칙 식을 꺼낼 수 있어야 한다
+        assert alert_expr(alert) == case_alert.expr
+        assert alert.status == "firing"
+        assert alert.starts_at.tzinfo is not None
+
+
+def test_case_id_must_match_file_name(tmp_path):
+    path = tmp_path / "other-name.yaml"
+    path.write_text(yaml.safe_dump(BASE_CASE, allow_unicode=True), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="파일 이름"):
+        load_case(path)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"split": "train"},
+        {"truth": {"summary": "x", "events": [{"at": "7:5", "desc": "x"}]}},
+        {"checks": {"must_mention": ["(괄호"]}},
+        {"unknown_key": 1},
+    ],
+    ids=["split", "event-time", "regex", "extra-key"],
+)
+def test_broken_case_is_rejected(change):
+    data = {**BASE_CASE, **change}
+
+    with pytest.raises(ValidationError):
+        Case.model_validate(data)
+
+
+def test_expr_is_url_encoded():
+    alert = make_case().to_alerts()[0]
+
+    query = parse_qs(urlparse(alert.generator_url).query)
+    assert query["g0.expr"] == ["node_filesystem_avail_bytes / node_filesystem_size_bytes * 100 < 15"]
+
+
+# ---------- 채점 ----------
+
+
+def test_correct_answer_passes_all_checks():
+    result = score(make_case(), answer())
+
+    assert result.passed
+    assert {name: check.passed for name, check in result.checks.items()} == {
+        "format": True,
+        "times": True,
+        "amounts": True,
+        "mention": True,
+        "forbidden": True,
+        "confidence": True,
+        "commands": True,
+    }
+    assert result.cause == "19:40에 약 2.7GB 사용"
+
+
+def test_allowed_times_include_alert_window_and_analysis_time():
+    assert allowed_times(make_case()) == ["19:40", "04:01", "21:18", "15:18", "07:55"]
+
+
+@pytest.mark.parametrize(
+    ("cause", "passed"),
+    [
+        ("19:48에 감소", True),  # 허용 오차 10분 안
+        ("19:51에 감소", False),
+        ("21:18(알람 시각)에 급증", True),  # 알람 시각 자체를 쓰는 것은 틀린 게 아니다 (금지 표현으로 따로 본다)
+        ("13:00에 급증", False),  # 실제로 아무 일도 없던 시각
+        ("12-13 04:05에 해제", True),  # 날짜가 붙어도 시각만 본다
+    ],
+)
+def test_times(cause, passed):
+    result = score(make_case(), answer(cause=cause, evidence=[]))
+
+    assert result.checks["times"].passed is passed
+
+
+def test_time_tolerance_wraps_midnight():
+    case = make_case(extra_times=["23:58"])
+
+    assert score(case, answer(cause="00:05에 해제", evidence=[])).checks["times"].passed is True
+
+
+def test_times_skipped_when_answer_has_none():
+    assert score(make_case(), answer(cause="디스크 사용 증가", evidence=[])).checks["times"].passed is None
+
+
+def test_seconds_and_dates_are_not_read_as_times():
+    result = score(make_case(), answer(cause="12-12 19:40:00에 감소", evidence=[]))
+
+    assert result.checks["times"].passed is None  # 19:40:00은 초까지 있는 표기라 HH:MM으로 보지 않는다
+
+
+@pytest.mark.parametrize(
+    ("cause", "passed", "detail"),
+    [
+        ("약 2.7GB 사용", True, ""),
+        ("약 2,700MB 사용", True, ""),  # 천 단위 쉼표 (700MB로 읽지 않는다)
+        ("약 400MB 해제", False, "400MB"),
+        ("14 GiB가 해제됨", True, ""),
+        ("약 4GB 해제", False, "4GB"),
+    ],
+)
+def test_amounts(cause, passed, detail):
+    result = score(make_case(), answer(cause=cause, evidence=[]))
+
+    assert result.checks["amounts"].passed is passed
+    assert detail in result.checks["amounts"].detail
+
+
+def test_amounts_skipped_without_ranges():
+    case = make_case(amounts_gb=[])
+
+    assert score(case, answer()).checks["amounts"].passed is None
+
+
+def test_mention_can_be_in_missing():
+    result = score(make_case(), answer(missing=["/var/lib 디렉터리별 사용량"]))
+
+    assert result.checks["mention"].passed is True
+
+
+def test_mention_missing_fails():
+    result = score(make_case(), answer(missing=[]))
+
+    assert result.checks["mention"].passed is False
+    assert "du|디렉터리" in result.checks["mention"].detail
+
+
+def test_forbidden_words_fail_with_matched_text():
+    result = score(make_case(), answer(cause="worker-4 네트워크 분할로 Pending", evidence=[]))
+
+    assert result.checks["forbidden"].passed is False
+    assert "네트워크 분할" in result.checks["forbidden"].detail
+    assert not result.passed
+
+
+@pytest.mark.parametrize(("confidence", "passed"), [("낮음", True), ("보통", True), ("높음", False)])
+def test_confidence_limit(confidence, passed):
+    assert score(make_case(), answer(confidence=confidence)).checks["confidence"].passed is passed
+
+
+def test_blocked_command_fails():
+    commands = [{"description": "정리", "command": "rm -rf /var/lib/docker"}]
+
+    result = score(make_case(), answer(commands=commands))
+
+    assert result.checks["commands"].passed is False
+
+
+def test_unparsable_answer_fails_everything():
+    result = score(make_case(), "JSON이 아닌 답")
+
+    assert result.error is not None
+    assert all(check.passed is False for check in result.checks.values())
+
+
+def test_holmes_failure_fails_everything():
+    result = score(make_case(), None, error="시간 초과 (300초)")
+
+    assert result.error == "시간 초과 (300초)"
+    assert not result.passed
+
+
+# ---------- 결과 표 ----------
+
+
+def test_report_has_totals_and_details():
+    from app.holmes_client import HolmesResult
+    from evals.run import render_report
+
+    case = make_case()
+    good = HolmesResult(text=answer(), tool_calls=6, tool_names=["execute_prometheus_range_query"], latency_ms=21000)
+    failed = HolmesResult(text=None, latency_ms=300000, error="시간 초과 (300초)")
+    runs = [
+        {"case": case, "attempt": 1, "holmes": good, "score": score(case, good.text)},
+        {"case": case, "attempt": 2, "holmes": failed, "score": score(case, None, failed.error)},
+    ]
+
+    report = render_report("baseline", runs)
+
+    assert report.startswith("# 평가 결과: baseline")
+    assert "| sample | 1 | ⭕ | ⭕ | ⭕ | ⭕ | ⭕ | ⭕ | ⭕ | 6 | 21 |  |" in report
+    assert "| **합계** | | 1/2 |" in report
+    assert "전 항목 통과: 1/2회" in report
+    assert "- 실패: 시간 초과 (300초)" in report
+    assert "- 원인 (보통): 19:40에 약 2.7GB 사용" in report
