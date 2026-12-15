@@ -1,0 +1,37 @@
+id: crashloop-sync-missing-vault-addr
+title: sync 시작 시 VAULT_ADDR 누락으로 CrashLoopBackOff
+split: tune
+source: 'docs/implementation.md 2-3 및 2-5 #1. 2026-12-15에 Prometheus ALERTS_FOR_STATE와 Loki로 파드·시각·오류를 확인했다. startsAt은
+  조건 시작 시각, analyzed_at은 평가용 첫 발화 시각(조건 시작 + 2분)이다. Prometheus 보존 30일.'
+analyzed_at: '2026-12-10T06:40:48Z'
+alerts:
+- labels:
+    ai_analyze: 'true'
+    severity: warning
+    env: private
+    cluster: k8s
+    instance: kube-state-metrics.monitoring.svc:8080
+    job: kube-state-metrics
+    alertname: KubePodCrashLooping
+    namespace: dangubi
+    pod: sync-785fbfc6fc-88nl9
+    container: dangubi-sync
+    reason: CrashLoopBackOff
+    uid: 0fafe7cb-1d2e-4749-8686-bfdfd552f82f
+  annotations:
+    summary: dangubi/sync-785fbfc6fc-88nl9의 dangubi-sync 컨테이너가 재시작을 반복 중
+    log_query: '{namespace="dangubi", pod="sync-785fbfc6fc-88nl9", container="dangubi-sync"}'
+  startsAt: '2026-12-10T06:38:48Z'
+  expr: kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} == 1
+truth:
+  summary: 'dangubi-sync가 시작할 때 VAULT_ADDR 환경 변수가 빠져 설정 로드가 실패했다. Loki에서 load config: VAULT_ADDR: required가 반복됐다.
+    배포에서 변수가 빠진 경위는 확인되지 않았다.'
+  events:
+  - at: '15:39'
+    desc: sync 파드에서 CrashLoopBackOff 조건 시작
+  - at: '15:41'
+    desc: CrashLoopBackOff 2분 지속으로 발화
+checks:
+  must_mention:
+  - VAULT_ADDR
+  - 누락|없|미설정|required|설정.*실패
