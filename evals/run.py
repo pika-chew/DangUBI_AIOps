@@ -14,9 +14,7 @@ holmes/ask_local.py와 같은 코드(app.holmes_client)로 보낸다. 즉 지금
 
 비용: 사례 1건에 약 $0.05~0.12 (2-5, 2-7 측정). 6건 × 3회면 약 $1~2.
 
-주의: 사례의 analyzed_at(원래 리포트가 나온 시각)은 아직 질문 글에 넣지 않는다. 운영 코드(build_ask)에
-분석 시각이 없기 때문이다 (2-9에서 추가). 그래서 지금은 Holmes가 "지금" 기준으로 조회하며, 운영에서
-재분석 리포트의 시각이 틀린 상황이 그대로 재현된다.
+과거 사례는 analyzed_at을 분석 기준 시각과 조회 종료로 전달한다.
 """
 
 import argparse
@@ -91,7 +89,13 @@ def main() -> int:
     runs: list[dict] = []
     with httpx.Client() as client:
         for case in cases:
-            ask = build_ask(case.to_alerts(), REPO / "runbooks", args.max_alerts)
+            ask = build_ask(
+                case.to_alerts(),
+                REPO / "runbooks",
+                args.max_alerts,
+                analyzed_at=case.analyzed_at_utc,
+                replay=True,
+            )
             for attempt in range(1, args.repeat + 1):
                 print(f"[{case.id} #{attempt}] 조사 중...", flush=True)
                 result = investigate(client, settings, system_prompt, ask)
