@@ -36,6 +36,7 @@ sys.path.insert(0, str(REPO))  # python evals/run.py로 실행해도 app, evals�
 from app.bedrock import _read_prompt  # noqa: E402
 from app.holmes_client import PROMPT_FILES, HolmesResult, build_ask, investigate  # noqa: E402
 from evals.case import CASES_DIR, Case, load_cases  # noqa: E402
+from evals.judgment import Judgments, load_judgments  # noqa: E402
 from evals.score import CHECK_NAMES, CaseScore, score  # noqa: E402
 
 RESULTS_DIR = REPO / "evals" / "results"
@@ -142,23 +143,37 @@ def rescore(raw_path: Path) -> int:
         runs.append({"case": case, "attempt": item["attempt"], "holmes": holmes, "score": score(case, holmes.text, holmes.error)})
 
     report = RESULTS_DIR / f"{stem}.md"
-    report.write_text(render_report(label, runs, run_at=run_at, rescored_at=datetime.now()), encoding="utf-8")
+    judgments = load_judgments(RESULTS_DIR / f"{stem}.judgments.yaml")
+    unknown = sorted(set(judgments.items) - {(run["case"].id, run["attempt"]) for run in runs}) if judgments else []
+    if unknown:
+        print(f"판정 파일에 없는 실행이 있습니다: {unknown}", file=sys.stderr)
+        return 2
+    report.write_text(render_report(label, runs, run_at=run_at, rescored_at=datetime.now(), judgments=judgments), encoding="utf-8")
     raw_path.write_text(json.dumps([_raw(run) for run in runs], ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"다시 채점: {_show(report)} (Holmes 호출 없음)")
     return 0
 
 
-def render_report(label: str, runs: list[dict], run_at: datetime | None = None, rescored_at: datetime | None = None) -> str:
-    """사례 × 항목 표, 항목별 합계, 실패 이유, 사람이 판정할 원인 문장."""
+def render_report(
+    label: str,
+    runs: list[dict],
+    run_at: datetime | None = None,
+    rescored_at: datetime | None = None,
+    judgments: Judgments | None = None,
+) -> str:
+    """사례 × 항목 표, 항목별 합계, 실패 이유, 원인 판정(판정 파일이 있으면)."""
     header = ["사례", "회", *(CHECK_LABELS[name] for name in CHECK_NAMES), "도구", "초", "원인 판정"]
     run_at = run_at or datetime.now()
     lines = [
         f"# 평가 결과: {label}",
         "",
         f"- 실행: {run_at.strftime('%Y-%m-%d %H:%M')} / 사례 {len({run['case'].id for run in runs})}건, 실행 {len(runs)}회",
-        "- 원인 판정 칸은 사람이 아래 원인 문장과 사례의 정답(truth.summary)을 비교해 1(맞음)/0(틀림)로 채운다",
         "- 표기: 1 통과, 0 실패, - 이 사례에서는 보지 않음",
     ]
+    if judgments:
+        lines.append(f"- 원인 판정: 판정 파일(`<이 파일 이름>.judgments.yaml`) 기준, 판정 {judgments.judged_by}")
+    else:
+        lines.append("- 원인 판정: 아직 없음. 같은 이름의 `.judgments.yaml`에 적고 `--rescore`로 반영한다 (evals/README.md)")
     if rescored_at:
         lines.append(f"- 다시 채점: {rescored_at.strftime('%Y-%m-%d %H:%M')} (답은 실행 때 그대로, 답지·채점 규칙만 지금 것)")
     lines += [
@@ -170,8 +185,12 @@ def render_report(label: str, runs: list[dict], run_at: datetime | None = None, 
         scored: CaseScore = run["score"]
         holmes: HolmesResult = run["holmes"]
         marks = [MARK[scored.checks[name].passed] for name in CHECK_NAMES]
+        judgment = judgments.items.get((scored.case_id, run["attempt"])) if judgments else None
+        verdict = str(judgment.cause) if judgment else ""
         lines.append(
-            f"| {scored.case_id} | {run['attempt']} | " + " | ".join(marks) + f" | {holmes.tool_calls} | {holmes.latency_ms / 1000:.0f} |  |"
+            f"| {scored.case_id} | {run['attempt']} | "
+            + " | ".join(marks)
+            + f" | {holmes.tool_calls} | {holmes.latency_ms / 1000:.0f} | {verdict} |"
         )
 
     totals = []
@@ -181,8 +200,9 @@ def render_report(label: str, runs: list[dict], run_at: datetime | None = None, 
     tokens_in = sum(run["holmes"].input_tokens for run in runs)
     tokens_cached = sum(run["holmes"].cached_tokens for run in runs)
     tokens_out = sum(run["holmes"].output_tokens for run in runs)
+    verdicts = [judgments.items[key].cause for key in ((run["case"].id, run["attempt"]) for run in runs) if judgments and key in judgments.items]
     lines += [
-        "| **합계** | | " + " | ".join(totals) + " | | | |",
+        "| **합계** | | " + " | ".join(totals) + f" | | | {f'{sum(verdicts)}/{len(verdicts)}' if verdicts else ''} |",
         "",
         f"- 전 항목 통과: {sum(run['score'].passed for run in runs)}/{len(runs)}회",
         f"- 토큰 합계: 입력 {tokens_in:,} (캐시 {tokens_cached:,}) / 출력 {tokens_out:,}",
@@ -197,6 +217,9 @@ def render_report(label: str, runs: list[dict], run_at: datetime | None = None, 
             lines.append(f"- 실패: {scored.error}")
         else:
             lines.append(f"- 원인 ({scored.confidence}): {scored.cause}")
+        judgment = judgments.items.get((case.id, run["attempt"])) if judgments else None
+        if judgment:
+            lines.append(f"- 원인 판정 {judgment.cause}: {judgment.note}")
         for name in CHECK_NAMES:
             check = scored.checks[name]
             if check.passed is False and check.detail and not scored.error:

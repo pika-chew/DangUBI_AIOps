@@ -323,3 +323,76 @@ def test_rescore_uses_saved_answers(tmp_path, monkeypatch):
     rewritten = json.loads(raw.read_text(encoding="utf-8"))
     assert rewritten[0]["text"] == saved["text"]
     assert rewritten[0]["checks"]["times"]["passed"] is True
+
+
+# ---------- 원인 판정 파일 ----------
+
+
+def _write_raw(tmp_path, attempts=(1,)):
+    raw = tmp_path / "raw" / "2026-12-15-1005-baseline.json"
+    raw.parent.mkdir(exist_ok=True)
+    item = {
+        "case": "sample", "text": answer(), "error": None, "tool_names": [], "tool_calls": 4, "tool_errors": 0,
+        "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "latency_ms": 9000, "checks": {},
+    }  # fmt: skip
+    raw.write_text(json.dumps([{**item, "attempt": attempt} for attempt in attempts]), encoding="utf-8")
+    return raw
+
+
+def test_rescore_shows_judgments(tmp_path, monkeypatch):
+    from evals import run
+
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [make_case()])
+    raw = _write_raw(tmp_path, attempts=(1, 2))
+    (tmp_path / "2026-12-15-1005-baseline.judgments.yaml").write_text(
+        "judged_by: 테스트\n"
+        "items:\n"
+        "  - {case: sample, attempt: 1, cause: 1, note: 맞음}\n"
+        "  - {case: sample, attempt: 2, cause: 0, note: 시각을 알람 시각으로 씀}\n",
+        encoding="utf-8",
+    )
+
+    assert run.rescore(raw) == 0
+
+    report = (tmp_path / "2026-12-15-1005-baseline.md").read_text(encoding="utf-8")
+    assert "판정 테스트" in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 9 | 1 |" in report
+    assert "| sample | 2 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 9 | 0 |" in report
+    assert "| | | 1/2 |" in report  # 합계 줄 끝: 원인 판정 1/2
+    assert "- 원인 판정 0: 시각을 알람 시각으로 씀" in report
+
+
+def test_rescore_rejects_judgment_for_unknown_run(tmp_path, monkeypatch):
+    from evals import run
+
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [make_case()])
+    raw = _write_raw(tmp_path)
+    (tmp_path / "2026-12-15-1005-baseline.judgments.yaml").write_text(
+        "judged_by: x\nitems:\n  - {case: sample, attempt: 3, cause: 1, note: 없는 실행}\n", encoding="utf-8"
+    )
+
+    assert run.rescore(raw) == 2
+
+
+def test_duplicate_judgment_is_rejected(tmp_path):
+    from evals.judgment import load_judgments
+
+    path = tmp_path / "x.judgments.yaml"
+    path.write_text(
+        "judged_by: x\nitems:\n  - {case: a, attempt: 1, cause: 1, note: y}\n  - {case: a, attempt: 1, cause: 0, note: z}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="두 번"):
+        load_judgments(path)
+
+
+@pytest.mark.parametrize("path", sorted((CASES_DIR.parent / "results").glob("*.judgments.yaml")), ids=lambda p: p.stem)
+def test_committed_judgment_files_load(path):
+    from evals.judgment import load_judgments
+
+    judgments = load_judgments(path)
+    case_ids = {case.id for case in load_cases()}
+    assert {case for case, _ in judgments.items} <= case_ids

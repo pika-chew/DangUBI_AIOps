@@ -218,7 +218,7 @@ docker compose -f holmes/docker-compose.local.yaml down
 .venv\Scripts\python.exe -m evals.run --rescore evals/results/raw/2026-12-15-1005-baseline.json
 ```
 
-- 자동 채점: 형식, 시각, 용량, 필수 언급, 금지 표현, 확신도, 명령어. 원인 문장이 맞는지는 결과 표의 "원인 판정" 칸에 사람이 적는다
+- 자동 채점: 형식, 시각, 용량, 필수 언급, 금지 표현, 확신도, 명령어. 원인 문장이 맞는지는 같은 이름의 `.judgments.yaml`에 1/0과 이유를 적고 `--rescore`로 표에 반영한다 ([evals/README.md](evals/README.md#원인-판정))
 - 결과 표(md)는 커밋하고, Holmes 답 원문(`evals/results/raw/`)은 커밋하지 않는다
 - 사례는 Prometheus 보존 기간(30일)이 지나면 다시 돌릴 수 없다. 사례 파일의 `source`에 날짜를 적어 둔다
 
