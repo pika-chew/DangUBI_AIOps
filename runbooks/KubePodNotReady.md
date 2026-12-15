@@ -9,9 +9,9 @@
 - `local-postgresql-wal`은 `WaitForFirstConsumer`로 파드 배치 조건을 고려할 때까지 PVC 바인딩을 미룬다. WAL PVC의 `Pending`을 보면 파드의 스케줄링 이벤트와 함께 읽는다. (출처: `DangUBI_GitOps/manifests/infra/storage/storageclasses.yaml`, `DangUBI_GitOps/docs/storage.md`, 2026-12-15)
 
 ## 확인 순서
-1. 알람의 namespace·pod 라벨을 `NS`·`POD`에 대입한다. `kube_pod_status_phase{namespace="NS",pod="POD"} == 1`을 알람 전부터 분석 시각까지 조회해 상태 전환을 본다. `kube_pod_info{namespace="NS",pod="POD",node!=""}`를 같은 구간에서 조회해 배치된 노드와 파드 UID가 바뀌었는지 확인한다. (출처: 운영 알람 규칙 · `prompts/holmes_investigation.md`)
-2. 확인된 노드를 `NODE`에 대입한다. `kube_node_status_condition{node="NODE",condition="Ready",status="true"}`와 `kube_node_spec_unschedulable{node="NODE"}`를 같은 구간에서 비교한다. `unschedulable=1`이면 새 파드 배치가 차단된 상태다. (출처: `prompts/holmes_investigation.md` · `origin/feature/eval-set:evals/cases/pending-pg1.yaml`)
-3. 파드 Events에서 스케줄러가 기록한 배치 실패 이유를 확인한다. 볼륨이 관련되면 파드가 참조하는 PVC의 바인딩 상태, PV 이름과 `spec.nodeAffinity`를 찾아 노드 상태와 대조한다. 로그가 있으면 `{namespace="NS",pod="POD"}`로 같은 시각의 종료·시작 로그를 확인한다. (출처: `DangUBI_Infra/ansible/roles/monitoring/files/rules/kubernetes.yml` · GitOps의 위 PostgreSQL PV 매니페스트)
+1. 알람의 `namespace`·`pod`를 `NS`·`POD`에 대입한다. `kube_pod_status_phase{namespace="NS",pod="POD"} == 1`과 `kube_pod_info{namespace="NS",pod="POD"}`를 지정된 시간 범위로 조회한다. 같은 이름의 파드가 교체됐다면 알람의 `uid`와 이전 UID를 구분하고, Pending 전후에 `node`가 찍힌 파드의 배치 노드를 확인한다. (출처: 운영 알람 규칙 · `prompts/holmes_investigation.md`)
+2. **노드 자체 상태와 새 파드 배치 차단을 따로 확인한다.** 대상 노드의 `kube_node_status_condition{node="NODE",condition="Ready",status="true"}`와 `kube_node_spec_unschedulable{node="NODE"}`를 동일 시간대에 조회한다. `Ready=1`과 `unschedulable=1`은 동시에 관측될 수 있다. 배치 차단 전환과 Pending 시작의 시각을 비교한다. (출처: `prompts/holmes_investigation.md` · `origin/feature/eval-set:evals/cases/pending-pg1.yaml`)
+3. **다른 노드에 배치할 수 있었는지 확인한다.** `dangubi-postgresql` 파드면 WAL PVC가 바인딩된 PV와 그 `spec.nodeAffinity`를 확인한다. 노드의 배치 차단과 볼륨의 노드 제약이 모두 확인되면 두 사실을 원인 설명에 연결한다. PVC·PV 또는 당시 스케줄러 Events를 조회할 수 없으면 필요한 자료를 `missing`에 적는다. 종료 로그는 `{namespace="NS",pod="POD"}`로 비교한다. (출처: Infra의 `KubePodNotReady` 규칙 · 위 GitOps PostgreSQL PV 매니페스트 · `origin/feature/eval-set:evals/cases/pending-pg1.yaml`)
 
 ## 착각하기 쉬운 것
 - `pending-pg1`에서는 PostgreSQL 정상 종료 중 나온 `context canceled`와 Alloy memberlist의 `Suspect` 로그를 근거로 API 연결 또는 네트워크 장애로 오판했다. 이 사례에서 노드는 Ready를 유지했고, 배치 차단과 로컬 WAL PV 제약으로 복제본이 Pending에 머물렀다. (출처: `docs/writing-prompt.md` · `origin/feature/eval-set:evals/results/2026-12-15-1005-baseline.judgments.yaml`)
