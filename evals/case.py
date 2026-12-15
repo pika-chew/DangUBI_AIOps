@@ -61,7 +61,7 @@ class Event(BaseModel):
 class Truth(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    summary: str  # 사람이 읽는 정답. 원인 문장 판정(⭕/❌)은 이것과 비교해 사람이 한다
+    summary: str  # 사람이 읽는 정답. 원인 문장 판정(1/0)은 이것과 비교해 사람이 한다
     events: list[Event] = Field(default_factory=list)
 
 

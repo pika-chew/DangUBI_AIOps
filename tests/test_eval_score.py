@@ -253,8 +253,24 @@ def test_report_has_totals_and_details():
     report = render_report("baseline", runs)
 
     assert report.startswith("# 평가 결과: baseline")
-    assert "| sample | 1 | ⭕ | ⭕ | ⭕ | ⭕ | ⭕ | ⭕ | ⭕ | 6 | 21 |  |" in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 6 | 21 |  |" in report
     assert "| **합계** | | 1/2 |" in report
     assert "전 항목 통과: 1/2회" in report
     assert "- 실패: 시간 초과 (300초)" in report
     assert "- 원인 (보통): 19:40에 약 2.7GB 사용" in report
+    assert "| sample | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 300 |  |" in report
+
+
+def test_report_marks_unchecked_items_with_dash():
+    from app.holmes_client import HolmesResult
+    from evals.run import render_report
+
+    case = make_case()
+    holmes = HolmesResult(text=answer(cause="디스크 사용 증가", evidence=[]), tool_calls=3, latency_ms=10000)
+    runs = [{"case": case, "attempt": 1, "holmes": holmes, "score": score(case, holmes.text)}]
+
+    report = render_report("x", runs)
+
+    # 시각·용량이 답에 없으면 "-" (보지 않음), 합계에서도 빠진다
+    assert "| sample | 1 | 1 | - | - | 1 | 1 | 1 | 1 | 3 | 10 |  |" in report
+    assert "| **합계** | | 1/1 | - | - | 1/1 |" in report

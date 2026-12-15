@@ -45,7 +45,8 @@ CHECK_LABELS = {
     "confidence": "확신도",
     "commands": "명령어",
 }
-MARK = {True: "⭕", False: "❌", None: "–"}
+# 1: 통과, 0: 실패, -: 이 사례에서는 보지 않음 (합계를 셀 때 그대로 더할 수 있게 숫자로 쓴다)
+MARK = {True: "1", False: "0", None: "-"}
 
 
 def main() -> int:
@@ -105,7 +106,8 @@ def render_report(label: str, runs: list[dict]) -> str:
         f"# 평가 결과: {label}",
         "",
         f"- 실행: {datetime.now().strftime('%Y-%m-%d %H:%M')} / 사례 {len({run['case'].id for run in runs})}건, 실행 {len(runs)}회",
-        "- 원인 판정 칸은 사람이 아래 원인 문장과 사례의 정답(truth.summary)을 비교해 ⭕/❌로 채운다",
+        "- 원인 판정 칸은 사람이 아래 원인 문장과 사례의 정답(truth.summary)을 비교해 1(맞음)/0(틀림)로 채운다",
+        "- 표기: 1 통과, 0 실패, - 이 사례에서는 보지 않음",
         "",
         "| " + " | ".join(header) + " |",
         "|" + "---|" * len(header),
@@ -121,7 +123,7 @@ def render_report(label: str, runs: list[dict]) -> str:
     totals = []
     for name in CHECK_NAMES:
         judged = [run["score"].checks[name].passed for run in runs if run["score"].checks[name].passed is not None]
-        totals.append(f"{sum(judged)}/{len(judged)}" if judged else "–")
+        totals.append(f"{sum(judged)}/{len(judged)}" if judged else "-")
     tokens_in = sum(run["holmes"].input_tokens for run in runs)
     tokens_cached = sum(run["holmes"].cached_tokens for run in runs)
     tokens_out = sum(run["holmes"].output_tokens for run in runs)
@@ -144,7 +146,7 @@ def render_report(label: str, runs: list[dict]) -> str:
         for name in CHECK_NAMES:
             check = scored.checks[name]
             if check.passed is False and check.detail and not scored.error:
-                lines.append(f"- {CHECK_LABELS[name]} ❌ {check.detail}")
+                lines.append(f"- {CHECK_LABELS[name]} 0: {check.detail}")
         lines.append(f"- 도구 호출 순서: {', '.join(run['holmes'].tool_names) or '(없음)'}")
     return "\n".join(lines) + "\n"
 
