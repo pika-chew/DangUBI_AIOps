@@ -7,7 +7,10 @@ holmes/ask_local.py와 같은 코드(app.holmes_client)로 보낸다. 즉 지금
 실행 (레포 루트에서, HOLMES_API_KEY 환경 변수 필요):
     python -m evals.run --label baseline
     python -m evals.run --label runbook-v1 --repeat 3
-    python -m evals.run --only pending-pg1
+    python -m evals.run --label try --only pending-pg1
+
+채점 규칙이나 답지만 바꿨으면 Holmes를 다시 부르지 않고 저장된 답으로 다시 채점한다 (무료):
+    python -m evals.run --rescore evals/results/raw/2026-12-15-1005-baseline.json
 
 비용: 사례 1건에 약 $0.05~0.12 (2-5, 2-7 측정). 6건 × 3회면 약 $1~2.
 
@@ -51,7 +54,8 @@ MARK = {True: "1", False: "0", None: "-"}
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="평가 세트 실행")
-    parser.add_argument("--label", required=True, help="결과 파일 이름에 붙일 이름 (예: baseline, runbook-v1)")
+    parser.add_argument("--label", help="결과 파일 이름에 붙일 이름 (예: baseline, runbook-v1)")
+    parser.add_argument("--rescore", type=Path, help="Holmes를 부르지 않고 이 원문 파일(results/raw/*.json)의 답을 다시 채점")
     parser.add_argument("--repeat", type=int, default=1, help="사례마다 몇 번 돌릴지 (같은 사례도 답이 흔들린다)")
     parser.add_argument("--only", nargs="*", default=[], help="이 id의 사례만")
     parser.add_argument("--split", choices=["tune", "holdout"], help="이 묶음의 사례만")
@@ -59,6 +63,11 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--max-alerts", type=int, default=3)
     args = parser.parse_args()
+
+    if args.rescore:
+        return rescore(args.rescore)
+    if not args.label:
+        parser.error("--label이 필요합니다 (--rescore가 아니면)")
 
     api_key = os.environ.get("HOLMES_API_KEY")
     if not api_key:
@@ -95,19 +104,64 @@ def main() -> int:
     raw.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(render_report(args.label, runs), encoding="utf-8")
     raw.write_text(json.dumps([_raw(run) for run in runs], ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n결과 표: {report.relative_to(REPO)}\n원문(커밋 안 함): {raw.relative_to(REPO)}")
+    print(f"\n결과 표: {_show(report)}\n원문(커밋 안 함): {_show(raw)}")
     return 0
 
 
-def render_report(label: str, runs: list[dict]) -> str:
+def rescore(raw_path: Path) -> int:
+    """저장된 Holmes 답을 지금의 답지·채점 규칙으로 다시 채점해, 같은 이름의 결과 표를 다시 쓴다."""
+    stem = raw_path.stem  # 2026-12-15-1005-baseline
+    parts = stem.split("-", 4)
+    if len(parts) < 5:
+        print(f"파일 이름이 <날짜>-<시각>-<label> 형식이 아닙니다: {raw_path.name}", file=sys.stderr)
+        return 2
+    run_at = datetime.strptime("-".join(parts[:4]), "%Y-%m-%d-%H%M")
+    label = parts[4]
+
+    cases = {case.id: case for case in load_cases(sorted(CASES_DIR.glob("*.yaml")))}
+    saved = json.loads(raw_path.read_text(encoding="utf-8"))
+    missing = sorted({item["case"] for item in saved} - cases.keys())
+    if missing:
+        print(f"사례 파일이 없습니다: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
+    runs = []
+    for item in saved:
+        holmes = HolmesResult(
+            text=item["text"],
+            error=item["error"],
+            tool_names=item["tool_names"],
+            tool_calls=item["tool_calls"],
+            tool_errors=item["tool_errors"],
+            input_tokens=item["input_tokens"],
+            cached_tokens=item["cached_tokens"],
+            output_tokens=item["output_tokens"],
+            latency_ms=item["latency_ms"],
+        )
+        case = cases[item["case"]]
+        runs.append({"case": case, "attempt": item["attempt"], "holmes": holmes, "score": score(case, holmes.text, holmes.error)})
+
+    report = RESULTS_DIR / f"{stem}.md"
+    report.write_text(render_report(label, runs, run_at=run_at, rescored_at=datetime.now()), encoding="utf-8")
+    raw_path.write_text(json.dumps([_raw(run) for run in runs], ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"다시 채점: {_show(report)} (Holmes 호출 없음)")
+    return 0
+
+
+def render_report(label: str, runs: list[dict], run_at: datetime | None = None, rescored_at: datetime | None = None) -> str:
     """사례 × 항목 표, 항목별 합계, 실패 이유, 사람이 판정할 원인 문장."""
     header = ["사례", "회", *(CHECK_LABELS[name] for name in CHECK_NAMES), "도구", "초", "원인 판정"]
+    run_at = run_at or datetime.now()
     lines = [
         f"# 평가 결과: {label}",
         "",
-        f"- 실행: {datetime.now().strftime('%Y-%m-%d %H:%M')} / 사례 {len({run['case'].id for run in runs})}건, 실행 {len(runs)}회",
+        f"- 실행: {run_at.strftime('%Y-%m-%d %H:%M')} / 사례 {len({run['case'].id for run in runs})}건, 실행 {len(runs)}회",
         "- 원인 판정 칸은 사람이 아래 원인 문장과 사례의 정답(truth.summary)을 비교해 1(맞음)/0(틀림)로 채운다",
         "- 표기: 1 통과, 0 실패, - 이 사례에서는 보지 않음",
+    ]
+    if rescored_at:
+        lines.append(f"- 다시 채점: {rescored_at.strftime('%Y-%m-%d %H:%M')} (답은 실행 때 그대로, 답지·채점 규칙만 지금 것)")
+    lines += [
         "",
         "| " + " | ".join(header) + " |",
         "|" + "---|" * len(header),
@@ -149,6 +203,11 @@ def render_report(label: str, runs: list[dict]) -> str:
                 lines.append(f"- {CHECK_LABELS[name]} 0: {check.detail}")
         lines.append(f"- 도구 호출 순서: {', '.join(run['holmes'].tool_names) or '(없음)'}")
     return "\n".join(lines) + "\n"
+
+
+def _show(path: Path) -> str:
+    # 레포 안이면 짧게 보여준다
+    return str(path.relative_to(REPO)) if path.is_relative_to(REPO) else str(path)
 
 
 def _summary_line(scored: CaseScore, holmes: HolmesResult) -> str:

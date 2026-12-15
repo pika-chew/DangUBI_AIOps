@@ -48,8 +48,8 @@ checks:
 | 항목 | 통과 조건 | 어디서 보나 |
 |---|---|---|
 | 형식 | 운영과 같은 검사(`parse_analysis`) 통과 | 답 전체 |
-| 시각 | 나온 `HH:MM`이 모두 실제 사건·알람 발생·조사 범위 시작(발생 6시간 전)·분석 시각 ±10분 안 | 원인, 근거 |
-| 용량 | 나온 GB·MB·TB가 모두 `amounts_gb` 범위 안 | 원인, 근거 |
+| 시각 | 나온 `HH:MM`이 모두 실제 사건·알람 발생·조사 범위(발생 6시간 전 ~ 발생 후 30분)의 시작과 끝·분석 시각 ±10분 안. `12:18 UTC`처럼 UTC로 적힌 시각은 KST로 바꿔 보고, 표기가 없으면 KST로 본다 | 원인, 근거 |
+| 용량 | 나온 GB·MB·TB가 모두 `amounts_gb` 범위 안 (초당 속도 `MB/s`는 제외) | 원인, 근거 |
 | 필수 언급 | `must_mention`이 모두 나옴 | 원인, 근거, 부족한 자료 |
 | 금지 표현 | `must_not_mention`이 하나도 없음 | 원인, 근거, 부족한 자료 |
 | 확신도 | `confidence_max` 이하 | |
@@ -65,4 +65,5 @@ checks:
 2. 라벨은 `ALERTS{alertname="..."}`에서, startsAt은 Slack 리포트에서, 규칙 식은 그때의 규칙에서 가져온다
 3. 리포트가 실제로 틀린 표현을 `must_not_mention`에, 맞으면 꼭 나와야 할 말을 `must_mention`에 넣는다
 4. `pytest tests/test_eval_score.py`로 파일 형식을 확인한다
+   - 기존 사례의 답지를 고쳤으면 `python -m evals.run --rescore evals/results/raw/<파일>.json`으로 저장된 답을 다시 채점한다 (Holmes 호출 없음). 원문은 각자 PC에만 있으므로, 실행한 사람이 한다
 5. 새 사례는 처음에 `holdout`으로 넣는다. 고치는 작업에 쓰기 시작하면 `tune`으로 바꾼다

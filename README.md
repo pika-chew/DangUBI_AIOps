@@ -213,6 +213,9 @@ docker compose -f holmes/docker-compose.local.yaml down
 
 # 사례 하나만
 .venv\Scripts\python.exe -m evals.run --label try --only pending-pg1
+
+# 답지나 채점 규칙만 고쳤을 때: Holmes를 부르지 않고 저장된 답으로 다시 채점 (무료)
+.venv\Scripts\python.exe -m evals.run --rescore evals/results/raw/2026-12-15-1005-baseline.json
 ```
 
 - 자동 채점: 형식, 시각, 용량, 필수 언급, 금지 표현, 확신도, 명령어. 원인 문장이 맞는지는 결과 표의 "원인 판정" 칸에 사람이 적는다
