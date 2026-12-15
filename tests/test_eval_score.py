@@ -129,7 +129,7 @@ def test_correct_answer_passes_all_checks():
 
 
 def test_allowed_times_include_alert_window_and_analysis_time():
-    assert allowed_times(make_case()) == ["19:40", "04:01", "21:18", "15:18", "07:55"]
+    assert allowed_times(make_case()) == ["19:40", "04:01", "21:18", "15:18", "21:48", "07:55"]
 
 
 @pytest.mark.parametrize(
@@ -146,6 +146,26 @@ def test_times(cause, passed):
     result = score(make_case(), answer(cause=cause, evidence=[]))
 
     assert result.checks["times"].passed is passed
+
+
+@pytest.mark.parametrize(
+    ("cause", "passed", "detail"),
+    [
+        ("12:18 UTC에 알람", True, ""),  # = KST 21:18 (알람 발생)
+        ("10:40Z에 감소", True, ""),  # = KST 19:40
+        ("19:02 UTC에 해제", True, ""),  # = KST 04:02 (자정 넘김)
+        ("12:18 UTC (21:18 KST)", True, ""),
+        ("11:18~12:18 UTC 사이 감소", False, "11:18 UTC(KST 20:18)"),  # 범위 뒤 UTC는 두 시각 모두에 적용
+        ("06:18~12:18 UTC 사이 감소", True, ""),  # = KST 15:18~21:18 (조사 범위)
+        ("12:02 KST에 급감", False, "12:02"),  # KST라고 적었으면 KST로 본다
+        ("01:02 UTC 현재 13.77%", False, "01:02 UTC(KST 10:02)"),  # 분석 시각이 아닌 "지금"
+    ],
+)
+def test_times_with_time_zone(cause, passed, detail):
+    result = score(make_case(), answer(cause=cause, evidence=[]))
+
+    assert result.checks["times"].passed is passed
+    assert detail in result.checks["times"].detail
 
 
 def test_time_tolerance_wraps_midnight():
@@ -172,6 +192,7 @@ def test_seconds_and_dates_are_not_read_as_times():
         ("약 400MB 해제", False, "400MB"),
         ("14 GiB가 해제됨", True, ""),
         ("약 4GB 해제", False, "4GB"),
+        ("쓰기 속도 1~2 MB/s, 약 2.7GB 사용", True, ""),  # 초당 속도는 용량으로 보지 않는다
     ],
 )
 def test_amounts(cause, passed, detail):
@@ -274,3 +295,31 @@ def test_report_marks_unchecked_items_with_dash():
     # 시각·용량이 답에 없으면 "-" (보지 않음), 합계에서도 빠진다
     assert "| sample | 1 | 1 | - | - | 1 | 1 | 1 | 1 | 3 | 10 |  |" in report
     assert "| **합계** | | 1/1 | - | - | 1/1 |" in report
+
+
+def test_rescore_uses_saved_answers(tmp_path, monkeypatch):
+    from evals import run
+
+    case = make_case()
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [case])
+    raw = tmp_path / "raw" / "2026-12-15-1005-baseline.json"
+    raw.parent.mkdir()
+    saved = {
+        "case": "sample", "attempt": 1, "text": answer(), "error": None, "tool_names": ["x"], "tool_calls": 4,
+        "tool_errors": 0, "input_tokens": 10, "cached_tokens": 5, "output_tokens": 1, "latency_ms": 9000,
+        "checks": {},
+    }  # fmt: skip
+    raw.write_text(json.dumps([saved]), encoding="utf-8")
+
+    assert run.rescore(raw) == 0
+
+    report = (tmp_path / "2026-12-15-1005-baseline.md").read_text(encoding="utf-8")
+    assert report.startswith("# 평가 결과: baseline")
+    assert "- 실행: 2026-12-15 10:05 / 사례 1건, 실행 1회" in report
+    assert "- 다시 채점: " in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 9 |  |" in report
+    # 원문 파일의 답은 그대로, 채점 결과만 새로 쓴다
+    rewritten = json.loads(raw.read_text(encoding="utf-8"))
+    assert rewritten[0]["text"] == saved["text"]
+    assert rewritten[0]["checks"]["times"]["passed"] is True
