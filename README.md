@@ -197,6 +197,28 @@ docker compose -f holmes/docker-compose.local.yaml down
 `ask_local.py`는 에이전트와 같은 코드(`app/holmes_client.py`)로 보내고(지시문 + 환경 설명 + 알람 + 런북),
 답을 1단계와 같은 검사(`parse_analysis`)로 확인한 뒤 호출된 도구, 소요 시간, 토큰을 출력한다. 에이전트 설정(`.env`)은 필요 없다.
 
+## 평가 세트 실행 (2-8)
+
+런북, 프롬프트, 코드, 모델을 바꾼 뒤 **과거에 실제로 울린 알람들**로 다시 조사시켜, 이전 결과와 점수를 비교한다.
+사례 형식과 사례 추가 방법은 [evals/README.md](evals/README.md)에 있다.
+
+위 "Holmes 로컬 테스트"의 1·2단계(터널, compose)를 띄운 상태에서 실행한다 (실제 Bedrock 유료 호출, 사례 1건에 약 $0.05~0.12).
+
+```powershell
+# 모든 사례를 1번씩. 결과 표는 evals/results/<날짜>-<label>.md 에 생긴다
+.venv\Scripts\python.exe -m evals.run --label baseline
+
+# 같은 사례도 답이 흔들리므로, 비교할 때는 3번씩 돌린다
+.venv\Scripts\python.exe -m evals.run --label runbook-v1 --repeat 3
+
+# 사례 하나만
+.venv\Scripts\python.exe -m evals.run --label try --only pending-pg1
+```
+
+- 자동 채점: 형식, 시각, 용량, 필수 언급, 금지 표현, 확신도, 명령어. 원인 문장이 맞는지는 결과 표의 "원인 판정" 칸에 사람이 적는다
+- 결과 표(md)는 커밋하고, Holmes 답 원문(`evals/results/raw/`)은 커밋하지 않는다
+- 사례는 Prometheus 보존 기간(30일)이 지나면 다시 돌릴 수 없다. 사례 파일의 `source`에 날짜를 적어 둔다
+
 ## 에이전트 + Holmes 통합 테스트 (2단계)
 
 위 "Holmes 로컬 테스트"의 1·2단계(터널, compose)를 띄운 상태에서, **에이전트를 거쳐** 알람 → Holmes 조사 → Slack 전송까지 운영과 같은 흐름으로 확인한다.
