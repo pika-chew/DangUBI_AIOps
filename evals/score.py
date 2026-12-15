@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 
 from app.analysis import Analysis, parse_analysis
-from app.holmes_client import investigation_window
 from evals.case import Case
 
 KST = timezone(timedelta(hours=9))
@@ -148,7 +147,8 @@ def check_times(case: Case, text: str) -> Check:
     allowed = [_minutes(value) for value in allowed_times(case)]
     tolerance = case.checks.time_tolerance_min
     wrong = [label for minutes, label in events if not any(_gap(minutes, ok) <= tolerance for ok in allowed)]
-    windows = [investigation_window(alert.starts_at, case.analyzed_at_utc, replay=True) for alert in case.alerts]
+    end = case.analyzed_at_utc
+    windows = [(min(alert.starts_at, end) - timedelta(hours=6), end) for alert in case.alerts]
     outside = [value for value, zone in query_times if not any(
         _query_time_in_window(value, zone, start, end) for start, end in windows
     )]

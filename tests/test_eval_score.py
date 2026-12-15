@@ -363,6 +363,14 @@ def test_eval_passes_case_reference_time_to_holmes(tmp_path, monkeypatch):
     case = make_case()
     asks = []
 
+    def build_ask(alerts, runbooks_dir, max_alerts, *, analyzed_at, replay):
+        assert alerts == case.to_alerts()
+        assert runbooks_dir == run.APP_REPO / "runbooks"
+        assert max_alerts == 3
+        assert analyzed_at == case.analyzed_at_utc
+        assert replay is True
+        return "replay ask"
+
     def investigate(client, settings, prompt, ask):
         asks.append(ask)
         return run.HolmesResult(text=answer())
@@ -371,12 +379,11 @@ def test_eval_passes_case_reference_time_to_holmes(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["evals.run", "--label", "test"])
     monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
     monkeypatch.setattr(run, "load_cases", lambda paths: [case])
+    monkeypatch.setattr(run, "build_ask", build_ask)
     monkeypatch.setattr(run, "investigate", investigate)
 
     assert run.main() == 0
-    assert len(asks) == 1
-    assert "분석 기준 시각(UTC): 2026-12-12T22:55:00+00:00" in asks[0]
-    assert "- 조회 종료(UTC): 2026-12-12T22:55:00+00:00" in asks[0]
+    assert asks == ["replay ask"]
 
 
 # ---------- 원인 판정 파일 ----------

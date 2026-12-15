@@ -5,6 +5,14 @@
 
 실행 방법은 [레포 README의 "평가 세트 실행"](../README.md#평가-세트-실행-2-8)을 본다.
 
+운영 코드가 옆의 `DangUBI_AIOps` 체크아웃에 있으면 평가 레포 루트에서 다음과 같이 실행한다. Holmes 클라이언트, 프롬프트, 런북은 운영 체크아웃에서 읽고 사례와 결과는 평가 레포에서 관리한다.
+
+```bash
+PYTHONPATH="../DangUBI_AIOps:." python -P -m evals.run --label runbook-v1 --repeat 3
+```
+
+`--rescore`는 평가 레포만으로 실행할 수 있다.
+
 ## 폴더
 
 | 경로 | 내용 | 커밋 |

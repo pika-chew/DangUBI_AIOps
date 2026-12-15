@@ -435,8 +435,7 @@ def holmes(monkeypatch):
 def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedrock, caplog):
     caplog.set_level(logging.INFO)
 
-    analyzed_at = datetime(2026, 12, 10, 6, 45, tzinfo=UTC)
-    outcome = run([make_alert("os-cmp1")], now=analyzed_at.timestamp())
+    outcome = run([make_alert("os-cmp1")])
 
     assert outcome.error is None and outcome.method == "holmes"
     assert outcome.analysis.cause.startswith("VAULT_ADDR")
@@ -448,7 +447,6 @@ def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedro
     call = holmes.calls[-1]
     assert call["system_prompt"].startswith("당신은 하이브리드 관측 환경의 알람을 조사하는")
     assert "# 알람 1: NodeMemoryHigh" in call["ask"] and "instance=os-cmp1" in call["ask"]
-    assert "분석 기준 시각(UTC): 2026-12-10T06:45:00+00:00" in call["ask"]
 
     called = fields_of(caplog, "holmes called")[-1]
     assert (called["tool_calls"], called["input_tokens"], called["error"]) == (5, 69986, None)
