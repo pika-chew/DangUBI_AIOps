@@ -20,7 +20,7 @@
    ```
 
 2. 대상 인스턴스의 5xx 요청률을 `sum by (code, verb, resource)`로 나눠 응답 코드와 요청 유형을 확인한다. 같은 시간대의 `{namespace="kube-system",pod="POD",container="kube-apiserver"}` 로그와 파드 상태를 대조한다. (출처: 운영 Prometheus `apiserver_request_total` · `prompts/holmes_investigation.md`)
-3. API 서버 로그에 etcd 오류가 있으면 같은 시각 해당 컨트롤 플레인의 `etcd_server_has_leader`와 WAL 동기화 지연을 확인한다. (출처: 운영 `EtcdNoLeader`·`EtcdSlowDisk` 규칙 · `runbooks/10-EtcdSlowDisk.md`)
+3. API 서버 로그에 etcd 오류가 있으면 같은 시각 해당 컨트롤 플레인의 `etcd_server_has_leader`와 WAL 동기화 지연을 확인한다. (출처: 운영 `EtcdNoLeader`·`EtcdSlowDisk` 규칙 · `runbooks/EtcdSlowDisk.md`)
 
 ## 착각하기 쉬운 것
 - 최근 30일 firing 이력이 없으며, 확인된 오판 기록도 없다. (출처: 운영 Prometheus `ALERTS`, 2026-12-15 · `runbooks/README.md`)
