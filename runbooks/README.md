@@ -34,17 +34,17 @@ AI 분석 대상(`ai_analyze="true"`) 알람 11개. 30일 대상 수는 2026-12-
 
 | 우선 | 알람 | 30일 대상 수 | 주로 어디서 | 상태 | 관련 평가 사례 | 적을 사실 후보 (출처 확인 후) |
 |---|---|---|---|---|---|---|
-| 1 | KubePodNotReady | 24 | dangubi 15, dangubi-data 9 | 미작성 | pending-pg1 | PostgreSQL 인스턴스가 노드에 묶임 (GitOps 매니페스트), WaitForFirstConsumer Pending |
-| 2 | NodeDiskAlmostFull | 11 | os-* 루트 7, `/srv/node/swift1` 4 | 미작성 | disk-os-cmp1-* (5) | 루트 고정 할당, Swift 저장소 마운트, 평소 오르내림 |
-| 3 | KubePodRunningNotReady | 50 | kube-system 16, calico-system 13, metallb 6, monitoring 6 | 대기 | 없음 (2-5 #5 사례 추가 필요) | 같은 노드의 파드가 함께 실패하면 노드부터. 노드별 DaemonSet(calico, metallb speaker, alloy) |
-| 4 | KubeJobFailed | 35 | dangubi `daily-pipeline-*`, `reconcile-manual-*` | 대기 | 없음 | dailyJob 단계(reconcile → ingest → …), 개발 중이라 실패가 잦음, 수동 실행 Job 이름 규칙 |
-| 5 | KubePodCrashLooping | 22 | dangubi(collector, sync), kube-system CSI, dangubi-data | 대기 | 없음 (2-5 #1 사례 추가 필요) | 설정은 external-secrets로 Vault에서 받음 (VAULT_ADDR 사례) |
-| 6 | KubeDeploymentReplicasMismatch | 6 | collector, tigera-operator, cinder-csi | 대기 | 없음 (2-5 #2 사례 추가 필요) | collector는 Swift에 저장 → Swift 503이면 NotReady |
-| 7 | KubeStatefulSetReplicasMismatch | 4 | argocd, (이전) mongodb·mysql | 대기 | 없음 | 지금 데이터 저장소는 PostgreSQL(CNPG)뿐. CNPG는 StatefulSet을 쓰지 않음 (확인 필요) |
-| 8 | NodeMemoryHigh | 2 | os-ctl1, os-ctl2 | 대기 | 없음 | 컨트롤 노드에 Kolla 서비스가 몰림, 값은 사용 가능 % |
-| 9 | HostOomKill | 0 | - | 보류 | 없음 | 울린 적이 생기면 작성 |
-| 10 | EtcdSlowDisk | 0 | - | 보류 | 없음 | 울린 적이 생기면 작성 |
-| 11 | KubeAPIErrorsHigh | 0 | - | 보류 | 없음 | 울린 적이 생기면 작성 |
+| 1 | KubePodNotReady | 24 | dangubi 15, dangubi-data 9 | 작성 완료 | pending-pg1 | PostgreSQL 인스턴스가 노드에 묶임 (GitOps 매니페스트), WaitForFirstConsumer Pending |
+| 2 | NodeDiskAlmostFull | 11 | os-* 루트 7, `/srv/node/swift1` 4 | 작성 완료 | disk-os-cmp1-* (5) | 루트 고정 할당, Swift 저장소 마운트, 평소 오르내림 |
+| 3 | KubePodRunningNotReady | 50 | kube-system 16, calico-system 13, metallb 6, monitoring 6 | 작성 완료 | 없음 (2-5 #5 사례 추가 필요) | 같은 노드의 파드가 함께 실패하면 노드부터. 노드별 DaemonSet(calico, metallb speaker, alloy) |
+| 4 | KubeJobFailed | 35 | dangubi `daily-pipeline-*`, `reconcile-manual-*` | 작성 완료 | 없음 | dailyJob 단계(reconcile → ingest → …), 개발 중이라 실패가 잦음, 수동 실행 Job 이름 규칙 |
+| 5 | KubePodCrashLooping | 22 | dangubi(collector, sync), kube-system CSI, dangubi-data | 작성 완료 | 없음 (2-5 #1 사례 추가 필요) | 설정은 external-secrets로 Vault에서 받음 (VAULT_ADDR 사례) |
+| 6 | KubeDeploymentReplicasMismatch | 6 | collector, tigera-operator, cinder-csi | 작성 완료 | 없음 (2-5 #2 사례 추가 필요) | collector는 Swift에 저장 → Swift 503이면 NotReady |
+| 7 | KubeStatefulSetReplicasMismatch | 4 | argocd, (이전) mongodb·mysql | 작성 완료 | 없음 | 지금 데이터 저장소는 PostgreSQL(CNPG)뿐. CNPG는 StatefulSet을 쓰지 않음 (확인 필요) |
+| 8 | NodeMemoryHigh | 2 | os-ctl1, os-ctl2 | 작성 완료 | 없음 | 컨트롤 노드에 Kolla 서비스가 몰림, 값은 사용 가능 % |
+| 9 | HostOomKill | 0 | - | 초안 | 없음 | 발화 시 커널 로그와 컨테이너 종료 상태 대조 |
+| 10 | EtcdSlowDisk | 0 | - | 초안 | 없음 | 발화 시 etcd 멤버별 WAL 동기화 지연과 저장 장치 확인 |
+| 11 | KubeAPIErrorsHigh | 0 | - | 초안 | 없음 | 발화 시 API 서버별 5xx 비율과 요청량 확인 |
 
-- 우선순위는 "평가 사례가 있는가"를 먼저 본다. 사례가 없으면 런북 효과를 잴 수 없으므로, 3~6번은 런북보다 **평가 사례(2-5의 #1, #2, #5)를 먼저** 만든다
-- 30일 동안 0번인 알람은 쓰지 않는다. 쓸 사실도, 잴 사례도 없다
+- 작성 상태는 문서 작성 여부를 나타낸다. 3~8번은 평가 사례를 보강한 뒤 런북 효과를 평가한다. 3·5·6번에는 기존 통합 테스트 2-5의 #5·#1·#2를 각각 활용할 수 있다.
+- 9~11번은 최근 30일 발화 이력이 0건인 상태에서 운영 설정을 근거로 작성한 초안이다. 실제 발화가 확인되면 현장 기록으로 확인 절차를 검증한다.
