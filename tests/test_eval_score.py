@@ -1,6 +1,7 @@
 """평가 세트(evals/)의 사례 파일과 채점 규칙. Holmes는 부르지 않는다."""
 
 import json
+import sys
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -128,8 +129,8 @@ def test_correct_answer_passes_all_checks():
     assert result.cause == "19:40에 약 2.7GB 사용"
 
 
-def test_allowed_times_include_alert_window_and_analysis_time():
-    assert allowed_times(make_case()) == ["19:40", "04:01", "21:18", "15:18", "21:48", "07:55"]
+def test_allowed_times_include_events_alert_and_analysis_time():
+    assert allowed_times(make_case()) == ["19:40", "04:01", "21:18", "07:55"]
 
 
 @pytest.mark.parametrize(
@@ -156,7 +157,7 @@ def test_times(cause, passed):
         ("19:02 UTC에 해제", True, ""),  # = KST 04:02 (자정 넘김)
         ("12:18 UTC (21:18 KST)", True, ""),
         ("11:18~12:18 UTC 사이 감소", False, "11:18 UTC(KST 20:18)"),  # 범위 뒤 UTC는 두 시각 모두에 적용
-        ("06:18~12:18 UTC 사이 감소", True, ""),  # = KST 15:18~21:18 (조사 범위)
+        ("06:18~12:18 UTC 사이 감소", False, "06:18 UTC"),  # 조회 시작 시각을 사건 시각으로 채점하지 않는다
         ("12:02 KST에 급감", False, "12:02"),  # KST라고 적었으면 KST로 본다
         ("01:02 UTC 현재 13.77%", False, "01:02 UTC(KST 10:02)"),  # 분석 시각이 아닌 "지금"
     ],
@@ -166,6 +167,35 @@ def test_times_with_time_zone(cause, passed, detail):
 
     assert result.checks["times"].passed is passed
     assert detail in result.checks["times"].detail
+
+
+@pytest.mark.parametrize(
+    ("evidence", "passed"),
+    [
+        ("조회 범위(UTC): 06:18~22:55", True),
+        ("조회 범위: 06:18 UTC ~ 22:55 UTC", True),
+        ("조회 범위: 06:18~22:55 UTC", True),
+        ("조회 범위(06:18~22:55 UTC) 안에 공간 감소가 관측됨", True),
+        ("조회 범위 종료(22:56 UTC)까지 관측", False),
+        ("조회 범위(UTC): 05:50~22:55", False),
+        ("조회 종료(UTC): 2026-12-12T22:55:01Z", False),
+        ("조회 범위(KST): 20:00~04:30", True),
+        ("조회 기간(KST): 16:00~19:10", True),
+    ],
+)
+def test_explicit_query_times_follow_replay_bounds(evidence, passed):
+    result = score(make_case(), answer(cause="19:40에 감소", evidence=[evidence]))
+
+    assert result.checks["times"].passed is passed
+    if not passed:
+        assert "조회 범위 밖 시각" in result.checks["times"].detail
+
+
+def test_event_times_still_checked_when_query_range_is_valid():
+    result = score(make_case(), answer(cause="13:00에 급증. 조회 범위(06:18~22:55 UTC)", evidence=[]))
+
+    assert result.checks["times"].passed is False
+    assert "근거 없는 사건 시각: 13:00" in result.checks["times"].detail
 
 
 def test_time_tolerance_wraps_midnight():
@@ -242,11 +272,13 @@ def test_blocked_command_fails():
     assert result.checks["commands"].passed is False
 
 
-def test_unparsable_answer_fails_everything():
+def test_unparsable_answer_fails_format_only():
     result = score(make_case(), "JSON이 아닌 답")
 
     assert result.error is not None
-    assert all(check.passed is False for check in result.checks.values())
+    assert result.checks["format"].passed is False
+    assert all(check.passed is None for name, check in result.checks.items() if name != "format")
+    assert not result.passed
 
 
 def test_holmes_failure_fails_everything():
@@ -279,7 +311,7 @@ def test_report_has_totals_and_details():
     assert "전 항목 통과: 1/2회" in report
     assert "- 실패: 시간 초과 (300초)" in report
     assert "- 원인 (보통): 19:40에 약 2.7GB 사용" in report
-    assert "| sample | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 300 |  |" in report
+    assert "| sample | 2 | 0 | - | - | - | - | - | - | 0 | 300 |  |" in report
 
 
 def test_report_marks_unchecked_items_with_dash():
@@ -323,6 +355,28 @@ def test_rescore_uses_saved_answers(tmp_path, monkeypatch):
     rewritten = json.loads(raw.read_text(encoding="utf-8"))
     assert rewritten[0]["text"] == saved["text"]
     assert rewritten[0]["checks"]["times"]["passed"] is True
+
+
+def test_eval_passes_case_reference_time_to_holmes(tmp_path, monkeypatch):
+    from evals import run
+
+    case = make_case()
+    asks = []
+
+    def investigate(client, settings, prompt, ask):
+        asks.append(ask)
+        return run.HolmesResult(text=answer())
+
+    monkeypatch.setenv("HOLMES_API_KEY", "test-holmes-key")
+    monkeypatch.setattr(sys, "argv", ["evals.run", "--label", "test"])
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [case])
+    monkeypatch.setattr(run, "investigate", investigate)
+
+    assert run.main() == 0
+    assert len(asks) == 1
+    assert "분석 기준 시각(UTC): 2026-12-12T22:55:00+00:00" in asks[0]
+    assert "- 조회 종료(UTC): 2026-12-12T22:55:00+00:00" in asks[0]
 
 
 # ---------- 원인 판정 파일 ----------
