@@ -33,8 +33,12 @@ LOKI_OK = {
 
 
 @pytest.fixture
-def settings(required_env):
-    return get_settings()
+def settings(required_env, tmp_path):
+    runbooks_dir = tmp_path / "runbooks"
+    runbooks_dir.mkdir()
+    (runbooks_dir / "_default.md").write_text("기본 런북", encoding="utf-8")
+    (runbooks_dir / "NodeMemoryHigh.md").write_text("메모리 런북", encoding="utf-8")
+    return get_settings().model_copy(update={"runbooks_dir": runbooks_dir})
 
 
 # ---------- 시간 범위 ----------
@@ -77,7 +81,8 @@ def test_collects_metrics_logs_and_runbook(settings):
     assert ctx.metrics.series[0].is_alert_target is True
     assert ctx.logs.selector == '{node="os-cmp1", env="private"}'
     assert [log.line for log in ctx.logs.lines] == ["oom"]
-    assert ctx.runbook.source == "_default.md"
+    assert ctx.runbook.source == "NodeMemoryHigh.md"
+    assert ctx.runbook.content == "메모리 런북"
 
 
 @respx.mock
