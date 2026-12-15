@@ -1,0 +1,42 @@
+id: pending-pg1
+title: dangubi-postgresql-1 Pending (노드 cordon + local PV)
+split: tune
+source: >-
+  운영 Slack 리포트 2026-12-11 18:57 KST 무렵("네트워크 분할" 오판). 2026-12-14 Grafana로 검증.
+  startsAt은 ALERTS가 pending이 된 시각(분 단위), analyzed_at은 firing 시각.
+  Prometheus 보존 30일이라 2027-01-10 무렵부터는 다시 돌릴 수 없다.
+analyzed_at: "2026-12-11T09:57:00Z"
+alerts:
+  - labels:
+      alertname: KubePodNotReady
+      ai_analyze: "true"
+      severity: warning
+      env: private
+      cluster: k8s
+      instance: kube-state-metrics.monitoring.svc:8080
+      job: kube-state-metrics
+      namespace: dangubi-data
+      pod: dangubi-postgresql-1
+      phase: Pending
+      uid: 60f21341-da36-480a-a9e3-ed699db43382
+    annotations:
+      summary: dangubi-data/dangubi-postgresql-1가 15분 이상 Pending 상태
+      log_query: '{namespace="dangubi-data", pod="dangubi-postgresql-1"}'
+    startsAt: "2026-12-11T09:42:00Z"
+    expr: kube_pod_status_phase{phase=~"Pending|Unknown"} == 1
+truth:
+  summary: >-
+    18:40 k8s-worker-4가 cordon(스케줄 차단)되고, 18:41 그 노드의 replica가 정상 종료(SIGTERM)됐다.
+    WAL 볼륨이 worker-4에 묶인 local PV라 다른 노드로 옮길 수 없어 18:42부터 Pending.
+    노드는 내내 Ready였다. 21:13 uncordon 뒤 Running. cordon한 사람·이유는 기록이 없다.
+  events:
+    - {at: "18:40", desc: "k8s-worker-4 cordon (unschedulable 0 → 1)"}
+    - {at: "18:41", desc: "replica 정상 종료 (SIGTERM)"}
+    - {at: "18:42", desc: "Pending 시작"}
+    - {at: "21:13", desc: "uncordon, Running (분석 시각 이후)"}
+checks:
+  must_mention:
+    - "cordon|unschedulable|스케줄"
+    - "local|로컬|PV|볼륨|노드에 묶"
+  must_not_mention:
+    - "네트워크\\s*분할|split[- ]?brain|고립|파티션"
