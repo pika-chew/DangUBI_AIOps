@@ -4,7 +4,7 @@
 주고받으며 Prometheus·Loki를 조회한다. 에이전트는 그 중간 과정에 끼지 않는다.
 
 - additional_system_prompt: 조사 지시문(holmes_investigation.md) + 인프라 환경 설명(environment.md)
-- ask: 알람 내용(이름, 라벨, 설명, 발생 시각, 규칙 식) + 런북
+- ask: 알람 내용(이름, 라벨, 설명, 발생 시각, 규칙 식) + 런북 + 대상 알람의 사전 조회 자료
 
 실패해도 예외를 던지지 않고 error에 사유를 담아 돌려준다. pipeline은 이 사유로 1단계 방식으로 전환한다.
 """
@@ -22,6 +22,7 @@ import httpx
 from app.analysis import Analysis
 from app.bedrock import _read_prompt
 from app.config import Settings, get_settings
+from app.context.disk import DISK_ALERT, disk_evidence
 from app.context.runbook import load_runbook
 from app.models import Alert
 
@@ -68,8 +69,9 @@ def build_ask(
     *,
     analyzed_at: datetime | None = None,
     replay: bool = False,
+    prometheus_url: str | None = None,
 ) -> str:
-    """Holmes가 조회할 시간 범위와 알람별 런북을 담는다."""
+    """시간 범위와 런북을 담고, 주소가 주어진 디스크 알람은 용량을 사전 조회한다."""
     reference_time = (analyzed_at or datetime.now(UTC)).astimezone(UTC)
     shown = alerts[:max_alerts]
     parts = [f"분석 기준 시각(UTC): {reference_time.isoformat()}"]
@@ -80,6 +82,9 @@ def build_ask(
     for index, alert in enumerate(shown, start=1):
         start, end = investigation_window(alert.starts_at, reference_time, replay=replay)
         parts.append(_render_alert(index, alert, start, end))
+        if prometheus_url and alert.name == DISK_ALERT:
+            evidence = disk_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
+            parts.append(f"## 알람 {index}의 디스크 사전 조회\n{evidence}")
         if alert.name not in runbooks:
             runbook = load_runbook(runbooks_dir, alert.name)
             runbooks[alert.name] = runbook.content or f"(런북 없음: {runbook.error})"

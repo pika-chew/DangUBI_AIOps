@@ -23,6 +23,10 @@ MAX_TREND_POINTS = 30
 ERROR_MAX_CHARS = 200
 
 
+class PrometheusQueryError(Exception):
+    """Prometheus가 반환한 조회 오류."""
+
+
 @dataclass
 class SeriesSummary:
     """시계열 1개를 숫자 몇 개로 줄인 것."""
@@ -51,6 +55,36 @@ def extract_expr(generator_url: str) -> str | None:
     return values[0] if values else None
 
 
+def query_range(
+    client: httpx.Client,
+    prometheus_url: str,
+    expr: str,
+    start: datetime,
+    end: datetime,
+    *,
+    step: int = STEP_SECONDS,
+    timeout: float | None = None,
+) -> list[dict]:
+    """읽기 전용 범위 조회의 원본 표본을 반환한다."""
+    options = {} if timeout is None else {"timeout": timeout}
+    response = client.get(
+        f"{prometheus_url.rstrip('/')}/api/v1/query_range",
+        params={"query": expr, "start": start.timestamp(), "end": end.timestamp(), "step": step},
+        **options,
+    )
+    # Prometheus는 쿼리 오류(400)일 때도 JSON 본문에 사유를 담아 준다.
+    body = response.json()
+    if not isinstance(body, dict):
+        raise ValueError("Prometheus 응답이 객체가 아님")
+    if body.get("status") != "success":
+        raise PrometheusQueryError(_short(f"HTTP {response.status_code}: {body.get('error', body)}"))
+    response.raise_for_status()
+    results = body["data"]["result"]
+    if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
+        raise ValueError("Prometheus 시계열 목록을 읽을 수 없음")
+    return results
+
+
 def fetch_metrics(
     client: httpx.Client,
     prometheus_url: str,
@@ -64,24 +98,13 @@ def fetch_metrics(
         return MetricContext(expr=None, error="generatorURL에 PromQL 식(g0.expr)이 없음")
 
     try:
-        response = client.get(
-            f"{prometheus_url.rstrip('/')}/api/v1/query_range",
-            params={
-                "query": expr,
-                "start": start.timestamp(),
-                "end": end.timestamp(),
-                "step": STEP_SECONDS,
-            },
-        )
-        # Prometheus는 쿼리 오류(400)일 때도 JSON 본문에 사유를 담아 준다
-        body = response.json()
-        if body.get("status") != "success":
-            return MetricContext(expr=expr, error=_short(f"HTTP {response.status_code}: {body.get('error', body)}"))
-        results = body["data"]["result"]
+        results = query_range(client, prometheus_url, expr, start, end)
         # 알람 대상 시계열을 앞으로 보낸 뒤 자른다. 그냥 앞에서 자르면 대상이 빠질 수 있다
         # sorted는 순서가 같은 것끼리는 원래 순서를 지킨다 (False=0이 True=1보다 앞)
         ordered = sorted(results, key=lambda item: not _is_alert_target(item.get("metric", {}), alert_labels))
         series = [_summarize(item, alert_labels) for item in ordered[:MAX_SERIES]]
+    except PrometheusQueryError as exc:
+        return MetricContext(expr=expr, error=str(exc))
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         # 연결 실패·시간 초과(HTTPError), JSON이 아님(ValueError), 응답 모양이 다름(KeyError, TypeError)
         return MetricContext(expr=expr, error=_short(f"{type(exc).__name__}: {exc}"))

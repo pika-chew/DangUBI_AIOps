@@ -455,6 +455,59 @@ def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedro
     assert fields_of(caplog, "analysis parsed")[-1]["method"] == "holmes"
 
 
+def test_holmes_gets_disk_drop_and_recovery_for_the_alert_mount(holmes_mode, holmes, bedrock):
+    event = datetime(2026, 12, 12, 12, 18, tzinfo=UTC)
+    now = event + timedelta(minutes=20)
+    labels = {"cluster": "openstack", "instance": "os-cmp1", "mountpoint": "/", "device": "/dev/vda2", "fstype": "ext4"}
+    alert = Alert(status="firing", labels={"alertname": "NodeDiskAlmostFull", **labels}, starts_at=event)
+    points = [(-2, 60), (-1, 60), (0, 57), (17, 57), (18, 71), (21, 98)]
+    metrics = {"node_filesystem_avail_bytes": points, "node_filesystem_size_bytes": [(m, 500) for m, _ in points]}
+    rows = [
+        {
+            "metric": {"__name__": name, **labels},
+            "values": [[(event + timedelta(minutes=minutes)).timestamp(), str(value * 10**9)] for minutes, value in values],
+        }
+        for name, values in metrics.items()
+    ]
+    with respx.mock:
+        route = respx.get(PROM_RANGE).respond(json={"status": "success", "data": {"result": rows}})
+        outcome = run([alert], now=now.timestamp())
+
+    assert outcome.method == "holmes" and outcome.error is None and bedrock.requests == []
+    assert route.call_count == 1
+    params = route.calls.last.request.url.params
+    assert float(params["end"]) == now.timestamp()
+    assert 'instance="os-cmp1",mountpoint="/",device="/dev/vda2"' in params["query"]
+    ask = holmes.calls[-1]["ask"]
+    assert "알람 1의 디스크 사전 조회" in ask
+    assert "12:17 UTC 60.00GB (12.00%) → 12-12 12:18 UTC 57.00GB (11.40%), -3.00GB (-0.60%p)" in ask
+    assert "하락 전 가용 바이트 수준에 처음 다시 도달한 관측 표본: 12-12 12:36 UTC 71.00GB" in ask
+    assert "98.00GB" not in ask
+
+
+@pytest.mark.parametrize("failure", ["network", "ambiguous"])
+def test_disk_prefetch_failure_still_calls_holmes(holmes_mode, holmes, bedrock, failure):
+    event = datetime(2026, 12, 12, 12, 18, tzinfo=UTC)
+    labels = {"instance": "os-cmp1", "mountpoint": "/"}
+    alert = Alert(status="firing", labels={"alertname": "NodeDiskAlmostFull", **labels}, starts_at=event)
+    with respx.mock:
+        route = respx.get(PROM_RANGE)
+        if failure == "network":
+            route.mock(side_effect=httpx.ConnectError("connection refused"))
+        else:
+            rows = [
+                {"metric": {"__name__": metric, "device": device, **labels}, "values": [[event.timestamp(), "10"]]}
+                for metric in ("node_filesystem_avail_bytes", "node_filesystem_size_bytes")
+                for device in ("/dev/vda2", "/dev/vdb2")
+            ]
+            route.respond(json={"status": "success", "data": {"result": rows}})
+        outcome = run([alert], now=event.timestamp())
+
+    assert outcome.method == "holmes" and outcome.error is None and bedrock.requests == []
+    assert "부족한 자료:" in holmes.calls[-1]["ask"]
+    assert "최대 감소:" not in holmes.calls[-1]["ask"]
+
+
 def test_holmes_write_command_is_filtered(holmes_mode, holmes, bedrock, caplog):
     caplog.set_level(logging.INFO)
 

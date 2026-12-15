@@ -206,7 +206,10 @@ def _investigate(group_key: str, alerts: list[Alert], analyzed_at: datetime) -> 
     settings = get_settings()
 
     # Holmes→Bedrock 요청은 LiteLLM이 마스킹하지만, Holmes 자체 로그에 원문이 남지 않게 여기서도 가린다
-    ask = build_ask(alerts, settings.runbooks_dir, settings.context_max_alerts, analyzed_at=analyzed_at)
+    ask = build_ask(
+        alerts, settings.runbooks_dir, settings.context_max_alerts,
+        analyzed_at=analyzed_at, prometheus_url=settings.prometheus_url,
+    )
     masked_ask, masked = get_masker().mask(ask)
 
     result = investigate(get_holmes_client(), settings, get_holmes_prompt(), masked_ask)
