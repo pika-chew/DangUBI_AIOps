@@ -1,5 +1,5 @@
 # KubeJobFailed
-> 마지막 확인: 2026-12-15 · 관련 평가 사례: 없음
+> 마지막 확인: 2026-12-16 · 관련 평가 사례: job-daily-pipeline-failed-steps
 
 ## 이 알람의 뜻
 - `kube_job_failed{condition="true"} == 1`이면 대기 시간 없이 발화한다. Job의 최종 `Failed` 조건을 본다. 실패 Job이 TTL로 삭제되면 알람 시계열이 사라질 수 있으므로 이후 실행 결과로 복구 여부를 확인한다. (출처: 운영 Prometheus `/api/v1/rules?type=alert`, 2026-12-15 · `DangUBI_Infra/ansible/roles/monitoring/files/rules/kubernetes.yml`)

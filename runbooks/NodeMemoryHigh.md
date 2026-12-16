@@ -1,5 +1,5 @@
 # NodeMemoryHigh
-> 마지막 확인: 2026-12-15 · 관련 평가 사례: 없음
+> 마지막 확인: 2026-12-16 · 관련 평가 사례: memory-os-ctl1-threshold-recovery
 
 ## 이 알람의 뜻
 - 사용 가능 메모리 비율(`node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes × 100`)이 10% 미만인 상태가 10분 지속되면 발화한다. 값이 낮아질수록 여유가 줄어든다. `MemAvailable`에는 커널이 회수해 다시 쓸 수 있는 캐시가 일부 포함된다. (출처: 운영 Prometheus `/api/v1/rules?type=alert`, 2026-12-15 · `DangUBI_Infra/ansible/roles/monitoring/files/rules/node.yml`)

@@ -15,10 +15,12 @@ from app.models import Alert
 CRASH_LOOP = "KubePodCrashLooping"
 RUNNING_NOT_READY = "KubePodRunningNotReady"
 REPLICA_MISMATCH = "KubeDeploymentReplicasMismatch"
-WORKLOAD_ALERTS = {CRASH_LOOP, RUNNING_NOT_READY, REPLICA_MISMATCH}
+JOB_FAILED = "KubeJobFailed"
+WORKLOAD_ALERTS = {CRASH_LOOP, RUNNING_NOT_READY, REPLICA_MISMATCH, JOB_FAILED}
 _ERRORS = r"(?i)error|fail|fatal|panic|exception|required|missing|denied|timeout|oom"
 _SWIFT_ERRORS = r"(?i)swift.*503|503.*swift"
 _SWIFT_WRITE_STATUS = re.compile(r"(?i)write Swift object:.*?\b(?:got|HTTP|status(?: code)?[:=]?)\s+([45]\d\d)\b")
+_FAILED_STEPS = re.compile(r"실패한 Step.*?:\s*\[([\w, ]+)\]")
 _SCOPE = ("cluster", "env", "job", "instance")
 _POD_KEY = "cluster, env, namespace, pod, uid"
 _TIMEOUT = 3.0
@@ -39,6 +41,8 @@ def workload_evidence(
     if alert_time.tzinfo is None:
         alert_time = alert_time.replace(tzinfo=UTC)
     anchor = min(alert_time, end)
+    if alert.name == JOB_FAILED:
+        return "\n".join(_job_failed(client, prometheus_url, loki_url, alert.labels, start, end, anchor))
     start = max(start, anchor - timedelta(minutes=30))
     end = min(end, anchor + timedelta(minutes=30))
     labels = alert.labels
@@ -210,7 +214,81 @@ def _deployment(client, url, namespace, deployment, start, end) -> tuple[list[st
     return lines, names
 
 
-def _logs(client, url, labels, pods, start, end, *, container=None, prefer_swift=False) -> list[str]:
+def _job_failed(client, url, loki_url, labels, start, end, anchor) -> list[str]:
+    if any(not labels.get(key) for key in ("cluster", "namespace", "job_name")):
+        return ["부족한 자료: 실패한 Job의 클러스터·네임스페이스·이름."]
+    start = max(start, anchor - timedelta(hours=2, minutes=15))
+    end = min(end, anchor + timedelta(hours=26))
+    namespace = {key: labels[key] for key in (*_SCOPE, "namespace") if labels.get(key)}
+    job = labels["job_name"]
+    target = {**namespace, "job_name": job}
+    pod_owner = metric_selector("kube_pod_owner", {
+        **namespace, "owner_kind": "Job", "owner_is_controller": "true", "owner_name": job,
+    })
+    metrics = _metric_group(target, "kube_job_failed", "kube_job_status_failed", "kube_job_owner", "kube_job_status_start_time")
+    # 실패한 Job과 파드 증거는 TTL으로 삭제될 수 있어 알림에 가까운 구간에서 찾는다.
+    job_end = min(end, anchor + timedelta(minutes=30))
+    data = _read(client, url, f"{metrics} or ({pod_owner} == 1)", start, job_end)
+    failed = [sample.time for sample in data.get("kube_job_failed", [])
+              if sample.value == 1 and sample.labels.get("condition") == "true"]
+    lines = []
+    if failed:
+        lines.append(f"Job Failed 조건 첫 관측: {_time(min(failed))}.")
+    else:
+        lines.append("부족한 자료: Job의 Failed 조건 표본.")
+    reasons = sorted({sample.labels["reason"] for sample in data.get("kube_job_status_failed", [])
+                      if sample.value > 0 and sample.labels.get("reason")})
+    if reasons:
+        lines.append(f"Kubernetes Job 실패 사유: {', '.join(reasons)}.")
+    cronjobs = {sample.labels["owner_name"] for sample in data.get("kube_job_owner", [])
+                if sample.value == 1 and sample.labels.get("owner_kind") == "CronJob" and sample.labels.get("owner_name")}
+    if len(cronjobs) == 1:
+        cronjob = next(iter(cronjobs))
+        lines.append(f"Job 소유 CronJob: {cronjob}.")
+        lines.extend(_next_cronjob_run(client, url, namespace, cronjob, job, anchor, end))
+    pods = sorted({sample.labels["pod"] for sample in data.get("kube_pod_owner", []) if sample.labels.get("pod")})[:4]
+    if pods:
+        starts = {sample.value for sample in data.get("kube_job_status_start_time", []) if sample.value > 0}
+        if len(starts) == 1:
+            started = next(iter(starts))
+            if start.timestamp() <= started <= anchor.timestamp():
+                start = datetime.fromtimestamp(started, UTC)
+        lines.extend(_logs(client, loki_url, labels, pods, start, job_end, job_failure=True))
+    else:
+        lines.append("부족한 자료: 해당 Job 소유 파드와 당시 로그.")
+    return lines
+
+
+def _next_cronjob_run(client, url, namespace, cronjob, failed_job, anchor, end) -> list[str]:
+    if end == anchor:
+        return ["후속 실행은 분석 기준 시각까지 확인할 수 있는 표본이 없음."]
+    owner = metric_selector("kube_job_owner", {
+        **namespace, "owner_kind": "CronJob", "owner_is_controller": "true", "owner_name": cronjob,
+    })
+    state = _metric_group(namespace, "kube_job_status_start_time", "kube_job_complete", "kube_job_failed")
+    query = f"{state} and on (cluster, env, namespace, job_name) ({owner} == 1)"
+    data = _read(client, url, query, anchor, end)
+    newer = sorted({
+        (sample.value, sample.labels["job_name"])
+        for sample in data.get("kube_job_status_start_time", [])
+        if anchor.timestamp() < sample.value <= sample.time and sample.labels.get("job_name")
+        and sample.labels["job_name"] != failed_job
+    })
+    if not newer:
+        return ["부족한 자료: 분석 범위 안에서 같은 CronJob의 후속 실행 시작을 확인할 표본."]
+    started, job = newer[0]
+    if sum(time == started for time, _ in newer) != 1:
+        return ["부족한 자료: 같은 CronJob의 첫 후속 실행을 하나로 확인할 표본."]
+    status = [
+        label for metric, label in (("kube_job_complete", "Complete"), ("kube_job_failed", "Failed"))
+        if any(sample.labels.get("job_name") == job and sample.labels.get("condition") == "true"
+               and sample.value == 1 and sample.time >= started for sample in data.get(metric, []))
+    ]
+    observed = status[0] if len(status) == 1 else "최종 상태 미확인"
+    return [f"같은 CronJob의 첫 후속 실행: {job}, {_time(started)} 시작, {observed}."]
+
+
+def _logs(client, url, labels, pods, start, end, *, container=None, prefer_swift=False, job_failure=False) -> list[str]:
     missing = "부족한 자료: 대상 파드의 같은 구간 오류 로그."
     if not url:
         return [missing]
@@ -224,6 +302,8 @@ def _logs(client, url, labels, pods, start, end, *, container=None, prefer_swift
         matchers.append(f"container={json.dumps(container)}")
     selector = "{" + ",".join(matchers) + "}"
     pattern = f"{_ERRORS}|swift|503" if prefer_swift else _ERRORS
+    if job_failure:
+        pattern += "|DailyResultDecider|실패"
     result = query_logs(client, url, selector, start, end, 12, line_regex=pattern, timeout=_TIMEOUT)
     lines = {}
     for item in result.lines:
@@ -235,10 +315,15 @@ def _logs(client, url, labels, pods, start, end, *, container=None, prefer_swift
             write_status = _SWIFT_WRITE_STATUS.search(item.line) if prefer_swift else None
             # 응답 코드를 보존하고 Swift 객체 URL 전체는 요청에 넣지 않는다.
             message = f"write Swift object: HTTP {write_status[1]}" if write_status else item.line[:300]
+            steps = _FAILED_STEPS.search(item.line) if job_failure else None
+            if steps:
+                message = f"배치 종료 로그 FAILED. 실패 단계: {steps[1]}"
             snippets = f"- {_time(item.time.timestamp())} {pod}: {message}"
             lines[pod, message] = snippets
     if lines:
-        snippets = sorted(lines.values(), key=lambda line: bool(prefer_swift and re.search(_SWIFT_ERRORS, line)))
+        snippets = sorted(lines.values(), key=lambda line: (
+            bool(prefer_swift and re.search(_SWIFT_ERRORS, line)) or (job_failure and "배치 종료 로그 FAILED" in line)
+        ))
         return ["같은 구간의 대상 파드 오류 로그 (Loki 발췌):", *snippets[-3:]]
     return [missing]
 

@@ -2,6 +2,7 @@ import json
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -652,6 +653,90 @@ def test_holmes_receives_scoped_workload_evidence(holmes_mode, holmes, bedrock, 
         assert "worker-4의 Ready 조건: Unknown" in ask and "monitoring/alloy-1" in ask
     else:
         assert "목표 2개, 가용 0개" in ask and "write Swift object: HTTP 503" in ask and "http://internal" not in ask
+
+
+def test_holmes_gets_failed_job_steps_and_next_cronjob_result(holmes_mode, holmes):
+    event = datetime(2026, 12, 15, 18, 59, tzinfo=UTC)
+    cutoff = event + timedelta(minutes=10)
+    labels = {"alertname": "KubeJobFailed", "cluster": "k8s", "namespace": "app", "job_name": "daily-1"}
+    alert = Alert(status="firing", labels=labels, starts_at=event)
+
+    def series(metric, labels, min_delta, value=1):
+        return {
+            "metric": {"__name__": metric, **labels},
+            "values": [[(event + timedelta(minutes=min_delta)).timestamp(), str(value)]],
+        }
+
+    def prometheus(request):
+        query = request.url.params["query"]
+        assert float(request.url.params["end"]) == cutoff.timestamp()
+        if 'owner_kind="Job"' in query:
+            assert 'owner_name="daily-1"' in query and 'job_name="daily-1"' in query
+            rows = [
+                series("kube_job_failed", {"condition": "true"}, 0),
+                series("kube_job_status_failed", {"reason": "BackoffLimitExceeded"}, 0),
+                series("kube_job_owner", {"owner_kind": "CronJob", "owner_name": "daily"}, 0),
+                series("kube_pod_owner", {"pod": "daily-1-abc"}, -1),
+            ]
+        else:
+            assert 'owner_kind="CronJob"' in query and 'owner_name="daily"' in query
+            next_start = (event + timedelta(minutes=2)).timestamp()
+            rows = [
+                series("kube_job_status_start_time", {"job_name": "daily-2"}, 2, next_start),
+                series("kube_job_complete", {"job_name": "daily-2", "condition": "true"}, 4),
+                series("kube_job_failed", {"job_name": "daily-2", "condition": "true"}, 11),
+            ]
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    def loki(request):
+        assert 'pod="daily-1-abc"' in request.url.params["query"]
+        message = "DailyResultDecider: 실패한 Step이 있어 Job을 FAILED로 끝냄: [reconcileStep, dailyRequeueWaitStep]"
+        return httpx.Response(200, json={"data": {"result": [{
+            "stream": {"pod": "daily-1-abc"},
+            "values": [[str(int(event.timestamp()) * 10**9), message]],
+        }]}})
+
+    with respx.mock:
+        respx.get(PROM_RANGE).mock(side_effect=prometheus)
+        respx.get(LOKI_RANGE).mock(side_effect=loki)
+        outcome = run([alert], now=cutoff.timestamp())
+
+    assert outcome.method == "holmes"
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "BackoffLimitExceeded" in ask and "reconcileStep, dailyRequeueWaitStep" in ask
+    assert "daily-2, 12-15 19:01 UTC 시작, Complete" in ask
+
+
+def test_holmes_gets_memory_threshold_episode_and_oom_delta(holmes_mode, holmes):
+    event = datetime(2026, 11, 30, 5, 47, tzinfo=UTC)
+    cutoff = event + timedelta(minutes=4)
+    labels = {"alertname": "NodeMemoryHigh", "cluster": "openstack", "instance": "os-ctl1"}
+    expr = "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100 < 10"
+    alert = Alert(
+        status="firing", labels=labels, starts_at=event,
+        generator_url="http://prometheus/graph?" + urlencode({"g0.expr": expr}),
+    )
+    identity = {"cluster": "openstack", "instance": "os-ctl1"}
+    data = {
+        "node_memory_MemAvailable_bytes": [9.9, 9.11, 9.4, 10.69, 10.82, 1],
+        "node_memory_MemTotal_bytes": [100] * 6,
+        "node_vmstat_oom_kill": [3, 3, 4, 4, 4, 10],
+    }
+    rows = [
+        {"metric": {"__name__": name, **identity},
+         "values": [[(event + timedelta(minutes=i)).timestamp(), str(value)] for i, value in enumerate(values)]}
+        for name, values in data.items()
+    ]
+    with respx.mock:
+        route = respx.get(PROM_RANGE).respond(json={"status": "success", "data": {"result": rows}})
+        outcome = run([alert], now=cutoff.timestamp())
+
+    assert outcome.method == "holmes" and route.call_count == 1
+    assert float(route.calls.last.request.url.params["end"]) == cutoff.timestamp()
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "최저 표본: 11-30 05:48 UTC 9.11%" in ask
+    assert "회복 첫 표본: 11-30 05:50 UTC 10.69%" in ask
+    assert "OOM kill 카운터 증가: 1회" in ask and "1.00%" not in ask
 
 
 def test_holmes_write_command_is_filtered(holmes_mode, holmes, bedrock, caplog):
