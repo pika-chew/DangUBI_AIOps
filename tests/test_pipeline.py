@@ -508,6 +508,94 @@ def test_disk_prefetch_failure_still_calls_holmes(holmes_mode, holmes, bedrock, 
     assert "최대 감소:" not in holmes.calls[-1]["ask"]
 
 
+@pytest.mark.parametrize("kind", ["crash", "readiness", "deployment"])
+def test_holmes_receives_scoped_workload_evidence(holmes_mode, holmes, bedrock, kind):
+    event = datetime(2026, 12, 12, 0, 0, tzinfo=UTC)
+    cutoff = event + timedelta(minutes=2)
+    namespace = {"cluster": "k8s", "namespace": "dangubi"}
+    pod = {**namespace, "pod": "target", "uid": "current"}
+    peer = {"namespace": "monitoring", "pod": "alloy-1", "uid": "peer"}
+    container = {**pod, "container": "app"}
+
+    def series(metric, labels, *points):
+        return {
+            "metric": {"__name__": metric, **labels},
+            "values": [[(event + timedelta(minutes=minute)).timestamp(), str(value)] for minute, value in points],
+        }
+
+    def prom_reply(request):
+        params = request.url.params
+        query = params["query"]
+        assert float(params["end"]) == cutoff.timestamp()
+        assert 'cluster="k8s"' in query
+        if kind == "crash":
+            assert '__name__=~' in query and 'uid="current"' in query and 'container="app"' in query
+            rows = [
+                series("kube_pod_container_status_waiting_reason", {**container, "reason": "CrashLoopBackOff"}, (0, 1)),
+                series("kube_pod_container_status_restarts_total", container, (-1, 2), (0, 3), (3, 99)),
+                series("kube_pod_container_status_last_terminated_reason", {**container, "reason": "Error"}, (0, 1)),
+                series("kube_pod_container_status_last_terminated_timestamp", container, (0, event.timestamp())),
+            ]
+        elif kind == "readiness" and "kube_node_status_condition" in query:
+            assert 'node="worker-4"' in query and 'namespace="dangubi"' not in query
+            rows = [
+                series("kube_node_status_condition", {"node": "worker-4", "status": "unknown"}, (0, 1)),
+                series("kube_pod_status_ready", peer, (-1, 1), (0, 0)),
+            ]
+        elif kind == "readiness":
+            assert 'uid="current"' in query and 'phase="Running"' in query
+            rows = [
+                series("kube_pod_status_ready", pod, (-1, 1), (0, 0)),
+                series("kube_pod_info", {**pod, "node": "worker-4"}, (0, 1)),
+            ]
+        else:
+            assert 'kube_deployment_spec_replicas|kube_deployment_status_replicas_available' in query
+            assert 'owner_name="collector"' in query and 'owner_is_controller="true"' in query
+            rows = [
+                series("kube_deployment_spec_replicas", {"deployment": "collector"}, (-1, 2), (0, 2)),
+                series("kube_deployment_status_replicas_available", {"deployment": "collector"}, (-1, 2), (0, 0)),
+                series("kube_pod_owner", {"pod": "collector-abc"}, (0, 1)),
+            ]
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    def loki_reply(request):
+        assert int(request.url.params["end"]) == int(cutoff.timestamp()) * 10**9
+        if kind == "crash":
+            assert 'pod="target"' in request.url.params["query"] and 'container="app"' in request.url.params["query"]
+            stream = {"pod": "target", "container": "app"}
+            line = f"load config: VAULT_ADDR: required. {SECRET_LOG_LINE}"
+        else:
+            assert 'pod="collector-abc"' in request.url.params["query"]
+            stream = {"pod": "collector-abc"}
+            line = f"write Swift object: PUT http://internal/{'x' * 350}, but got 503 instead"
+        values = [[str(int(event.timestamp()) * 10**9), line],
+                  [str(int((cutoff + timedelta(minutes=1)).timestamp()) * 10**9), "future error"]]
+        return httpx.Response(200, json={"data": {"result": [{"stream": stream, "values": values}]}})
+
+    names = {"crash": "KubePodCrashLooping", "readiness": "KubePodRunningNotReady",
+             "deployment": "KubeDeploymentReplicasMismatch"}
+    labels = {"crash": container, "readiness": pod, "deployment": {**namespace, "deployment": "collector"}}
+    alert = Alert(status="firing", labels={**labels[kind], "alertname": names[kind]}, starts_at=event)
+    with respx.mock:
+        prom = respx.get(PROM_RANGE).mock(side_effect=prom_reply)
+        loki = respx.get(LOKI_RANGE).mock(side_effect=loki_reply)
+        outcome = run([alert], now=cutoff.timestamp())
+
+    assert outcome.method == "holmes" and bedrock.requests == []
+    assert prom.call_count == (2 if kind == "readiness" else 1)
+    assert loki.call_count == (0 if kind == "readiness" else 1)
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "워크로드 사전 조회" in ask and "future error" not in ask
+    if kind == "crash":
+        assert "VAULT_ADDR: required" in ask and "3회" in ask and "99회" not in ask
+        assert "마지막 종료 사유 표본: Error" in ask and "종료 시각" in ask
+        assert "hunter2" not in ask and "010-1234-5678" not in ask
+    elif kind == "readiness":
+        assert "worker-4의 Ready 조건: Unknown" in ask and "monitoring/alloy-1" in ask
+    else:
+        assert "목표 2개, 가용 0개" in ask and "write Swift object: HTTP 503" in ask and "http://internal" not in ask
+
+
 def test_holmes_write_command_is_filtered(holmes_mode, holmes, bedrock, caplog):
     caplog.set_level(logging.INFO)
 

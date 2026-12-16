@@ -14,8 +14,11 @@ from app.models import Alert
 
 CRASH_LOOP = "KubePodCrashLooping"
 RUNNING_NOT_READY = "KubePodRunningNotReady"
-WORKLOAD_ALERTS = {CRASH_LOOP, RUNNING_NOT_READY}
+REPLICA_MISMATCH = "KubeDeploymentReplicasMismatch"
+WORKLOAD_ALERTS = {CRASH_LOOP, RUNNING_NOT_READY, REPLICA_MISMATCH}
 _ERRORS = r"(?i)error|fail|fatal|panic|exception|required|missing|denied|timeout|oom"
+_SWIFT_ERRORS = r"(?i)swift.*503|503.*swift"
+_SWIFT_WRITE_STATUS = re.compile(r"(?i)write Swift object:.*?\b(?:got|HTTP|status(?: code)?[:=]?)\s+([45]\d\d)\b")
 _SCOPE = ("cluster", "env", "job", "instance")
 _POD_KEY = "cluster, env, namespace, pod, uid"
 _TIMEOUT = 3.0
@@ -39,7 +42,7 @@ def workload_evidence(
     start = max(start, anchor - timedelta(minutes=30))
     end = min(end, anchor + timedelta(minutes=30))
     labels = alert.labels
-    required = ["cluster", "namespace", "pod"]
+    required = ["cluster", "namespace", "deployment" if alert.name == REPLICA_MISMATCH else "pod"]
     if alert.name == CRASH_LOOP:
         required.append("container")
     if any(not labels.get(key) for key in required):
@@ -47,6 +50,13 @@ def workload_evidence(
 
     scope = {key: labels[key] for key in _SCOPE if labels.get(key)}
     namespace = {**scope, "namespace": labels["namespace"]}
+    if alert.name == REPLICA_MISMATCH:
+        lines, pods = _deployment(client, prometheus_url, namespace, labels["deployment"], start, end)
+        if pods:
+            swift_collector = labels["namespace"] == "dangubi" and labels["deployment"] == "collector"
+            lines.extend(_logs(client, loki_url, labels, pods, start, end, prefer_swift=swift_collector))
+        return "\n".join(lines)
+
     pod = {**namespace, "pod": labels["pod"]}
     if labels.get("uid"):
         pod["uid"] = labels["uid"]
@@ -161,27 +171,74 @@ def _running_ready(labels: dict[str, str]) -> str:
     return f"{readiness} and on ({_POD_KEY}) ({running} == 1)"
 
 
-def _logs(client, url, labels, pods, start, end, *, container) -> list[str]:
+def _deployment(client, url, namespace, deployment, start, end) -> tuple[list[str], list[str]]:
+    labels = {**namespace, "deployment": deployment}
+    wanted = "kube_deployment_spec_replicas"
+    available = "kube_deployment_status_replicas_available"
+    pod_owner = metric_selector("kube_pod_owner", {**namespace, "owner_kind": "ReplicaSet", "owner_is_controller": "true"})
+    rs_owner = metric_selector("kube_replicaset_owner", {
+        **namespace, "owner_kind": "Deployment", "owner_is_controller": "true", "owner_name": deployment,
+    })
+    pods = f'label_replace(({pod_owner} == 1), "replicaset", "$1", "owner_name", "(.+)")'
+    ownership = f"{pods} and on (cluster, env, namespace, replicaset) ({rs_owner} == 1)"
+    replicas = _metric_group(labels, wanted, available)
+    query = f"{replicas} or ({ownership})"
+    data = _read(client, url, query, start, end)
+    target = _timeline(data.get(wanted, []))
+    actual = _timeline(data.get(available, []))
+    common = target.keys() & actual.keys()
+    lines = []
+    if common:
+        last = max(common)
+        lines.append(f"복제본 마지막 공통 표본: {_time(last)} 목표 {target[last]:g}개, 가용 {actual[last]:g}개.")
+        changes = [ts for ts in common if ts - STEP_SECONDS in common and (
+            target[ts], actual[ts]) != (target[ts - STEP_SECONDS], actual[ts - STEP_SECONDS])]
+        if changes:
+            change = max(changes)
+            prev = change - STEP_SECONDS
+            lines.append(f"복제본 수의 가장 최근 변화 표본: {_time(change)} 목표 {target[prev]:g}→{target[change]:g}개, 가용 {actual[prev]:g}→{actual[change]:g}개.")
+    else:
+        lines.append("부족한 자료: 목표·가용 복제본을 함께 확인할 표본.")
+    owners = data.get("kube_pod_owner", [])
+    last_seen = {}
+    for sample in owners:
+        if sample.labels.get("pod"):
+            last_seen[sample.labels["pod"]] = max(sample.time, last_seen.get(sample.labels["pod"], sample.time))
+    names = sorted(last_seen, key=lambda name: (-last_seen[name], name))[:4]
+    if not names:
+        lines.append("부족한 자료: 당시 Deployment → ReplicaSet → Pod 소유 관계.")
+    return lines, names
+
+
+def _logs(client, url, labels, pods, start, end, *, container=None, prefer_swift=False) -> list[str]:
     missing = "부족한 자료: 대상 파드의 같은 구간 오류 로그."
     if not url:
         return [missing]
     matchers = [f"{key}={json.dumps(labels[key])}" for key in ("cluster", "env", "namespace") if labels.get(key)]
-    matchers.append(f"pod={json.dumps(pods[0])}")
-    matchers.append(f"container={json.dumps(container)}")
+    if len(pods) == 1:
+        matchers.append(f"pod={json.dumps(pods[0])}")
+    else:
+        names = "|".join(re.escape(pod) for pod in pods)
+        matchers.append(f"pod=~{json.dumps(names)}")
+    if container:
+        matchers.append(f"container={json.dumps(container)}")
     selector = "{" + ",".join(matchers) + "}"
-    result = query_logs(client, url, selector, start, end, 12, line_regex=_ERRORS, timeout=_TIMEOUT)
+    pattern = f"{_ERRORS}|swift|503" if prefer_swift else _ERRORS
+    result = query_logs(client, url, selector, start, end, 12, line_regex=pattern, timeout=_TIMEOUT)
     lines = {}
     for item in result.lines:
         if (
-            start <= item.time <= end and re.search(_ERRORS, item.line) and item.stream.get("pod") in pods
+            start <= item.time <= end and re.search(pattern, item.line) and item.stream.get("pod") in pods
             and (not container or item.stream.get("container") == container)
         ):
             pod = item.stream["pod"]
-            message = item.line[:300]
+            write_status = _SWIFT_WRITE_STATUS.search(item.line) if prefer_swift else None
+            # 응답 코드를 보존하고 Swift 객체 URL 전체는 요청에 넣지 않는다.
+            message = f"write Swift object: HTTP {write_status[1]}" if write_status else item.line[:300]
             snippets = f"- {_time(item.time.timestamp())} {pod}: {message}"
             lines[pod, message] = snippets
     if lines:
-        snippets = list(lines.values())
+        snippets = sorted(lines.values(), key=lambda line: bool(prefer_swift and re.search(_SWIFT_ERRORS, line)))
         return ["같은 구간의 대상 파드 오류 로그 (Loki 발췌):", *snippets[-3:]]
     return [missing]
 
