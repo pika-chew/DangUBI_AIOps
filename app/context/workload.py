@@ -13,9 +13,11 @@ from app.context.prometheus import STEP_SECONDS, PrometheusQueryError, metric_se
 from app.models import Alert
 
 CRASH_LOOP = "KubePodCrashLooping"
-WORKLOAD_ALERTS = {CRASH_LOOP}
+RUNNING_NOT_READY = "KubePodRunningNotReady"
+WORKLOAD_ALERTS = {CRASH_LOOP, RUNNING_NOT_READY}
 _ERRORS = r"(?i)error|fail|fatal|panic|exception|required|missing|denied|timeout|oom"
 _SCOPE = ("cluster", "env", "job", "instance")
+_POD_KEY = "cluster, env, namespace, pod, uid"
 _TIMEOUT = 3.0
 
 
@@ -48,6 +50,9 @@ def workload_evidence(
     pod = {**namespace, "pod": labels["pod"]}
     if labels.get("uid"):
         pod["uid"] = labels["uid"]
+    if alert.name == RUNNING_NOT_READY:
+        return "\n".join(_running_not_ready(client, prometheus_url, pod, scope, start, end, anchor.timestamp()))
+
     lines, log_start = _crash_loop(client, prometheus_url, {**pod, "container": labels["container"]}, start, end)
     lines.extend(_logs(client, loki_url, labels, [labels["pod"]], log_start, end, container=labels["container"]))
     return "\n".join(lines)
@@ -93,6 +98,67 @@ def _crash_loop(client, url, container, start, end) -> tuple[list[str], datetime
     if observed:
         start = datetime.fromtimestamp(min(observed), UTC)
     return lines, start
+
+
+def _running_not_ready(client, url, pod, scope, start, end, anchor) -> list[str]:
+    ready = "kube_pod_status_ready"
+    placement = "kube_pod_info"
+    target_ready = _running_ready(pod)
+    info = metric_selector(placement, pod, 'node!=""')
+    data = _read(client, url, f"({target_ready}) or {info}", start, end)
+    uids = {sample.labels["uid"] for sample in data.get(ready, []) if sample.labels.get("uid")}
+    if len(uids) > 1:
+        return ["부족한 자료: Running 상태의 대상 파드 UID를 하나로 확인할 수 없음."]
+    target = _timeline(data.get(ready, []))
+    nearby = {ts: value for ts, value in target.items() if abs(ts - anchor) <= 5 * STEP_SECONDS}
+    not_ready = [ts for ts, value in nearby.items() if value == 0]
+    if not not_ready:
+        return ["부족한 자료: 알림 시각 주변에 Running이면서 Ready가 꺼진 대상 파드 표본."]
+    onset = min(not_ready)
+    while target.get(onset - STEP_SECONDS) == 0:
+        onset -= STEP_SECONDS
+    lines = [f"대상 파드 Running·NotReady 연속 구간 첫 표본: {_time(onset)}."]
+    nodes = {sample.labels["node"] for sample in data.get(placement, []) if sample.time == onset and sample.labels.get("node")}
+    if len(nodes) != 1:
+        return [*lines, "부족한 자료: NotReady가 관측된 시각의 대상 배치 노드."]
+    node = next(iter(nodes))
+    members = metric_selector(placement, {**scope, "node": node})
+    peers = f"({_running_ready(scope)}) and on ({_POD_KEY}) {members}"
+    conditions = metric_selector("kube_node_status_condition", {**scope, "node": node, "condition": "Ready"})
+    context = _read(client, url, f"({peers}) or {conditions}", start, end)
+    statuses = {
+        sample.labels.get("status") for sample in context.get("kube_node_status_condition", [])
+        if sample.value == 1 and sample.time == onset
+    } - {None}
+    if len(statuses) == 1:
+        status = next(iter(statuses))
+        lines.append(f"같은 시각 {node}의 Ready 조건: {status.capitalize()}.")
+    else:
+        lines.append(f"부족한 자료: 같은 시각 {node}의 Ready 조건을 하나로 확인할 표본.")
+    peer_samples = {}
+    for sample in context.get(ready, []):
+        namespace = sample.labels.get("namespace")
+        name = sample.labels.get("pod")
+        uid = sample.labels.get("uid")
+        if all((namespace, name, uid)) and (namespace, name) != (pod["namespace"], pod["pod"]):
+            peer_samples.setdefault((namespace, name, uid), []).append(sample)
+    affected = set()
+    for (namespace, name, _), samples in peer_samples.items():
+        timeline = _timeline(samples)
+        if any(value == 0 and abs(ts - onset) <= 5 * STEP_SECONDS and timeline.get(ts - STEP_SECONDS) == 1
+               for ts, value in timeline.items()):
+            affected.add(f"{namespace}/{name}")
+    if affected:
+        lines.append(f"±5분 이내 같은 노드에서 Ready→NotReady로 바뀐 다른 Running 파드 {len(affected)}개: {', '.join(sorted(affected)[:6])}.")
+    else:
+        lines.append("부족한 자료: 같은 노드의 다른 파드에서 같은 구간 Ready 전환을 확인할 표본.")
+    return lines
+
+
+def _running_ready(labels: dict[str, str]) -> str:
+    readiness = metric_selector("kube_pod_status_ready", {**labels, "condition": "true"})
+    running = metric_selector("kube_pod_status_phase", {**labels, "phase": "Running"})
+    return f"{readiness} and on ({_POD_KEY}) ({running} == 1)"
 
 
 def _logs(client, url, labels, pods, start, end, *, container) -> list[str]:
