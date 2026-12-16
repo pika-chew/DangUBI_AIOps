@@ -9,6 +9,7 @@
 조회는 읽기 전용(GET)만 한다. 실패해도 예외를 던지지 않고 error에 사유를 담아 돌려준다.
 """
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import parse_qs, urlparse
@@ -25,6 +26,11 @@ ERROR_MAX_CHARS = 200
 
 class PrometheusQueryError(Exception):
     """Prometheus가 반환한 조회 오류."""
+
+
+def metric_selector(name: str, labels: dict[str, str], *extra_matchers: str) -> str:
+    matchers = [f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in labels.items()]
+    return f"{name}{{{','.join([*matchers, *extra_matchers])}}}"
 
 
 @dataclass

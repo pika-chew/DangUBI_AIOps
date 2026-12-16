@@ -80,16 +80,26 @@ def fetch_logs(
     if selector is None:
         return LogContext(selector=None, skipped_reason="알람 라벨로 로그 대상을 좁힐 수 없음")
 
+    return query_logs(client, loki_url, selector, start, end, max_lines)
+
+
+def query_logs(
+    client: httpx.Client, loki_url: str, selector: str, start: datetime, end: datetime, max_lines: int,
+    *, line_regex: str | None = None, timeout: float | None = None,
+) -> LogContext:
+    query = f"{selector} |~ {json.dumps(line_regex)}" if line_regex else selector
+    options = {} if timeout is None else {"timeout": timeout}
     try:
         response = client.get(
             f"{loki_url.rstrip('/')}/loki/api/v1/query_range",
             params={
-                "query": selector,
+                "query": query,
                 "start": _to_ns(start),
                 "end": _to_ns(end),
                 "limit": max_lines,
                 "direction": "backward",  # 최근 로그부터
             },
+            **options,
         )
         # Loki는 오류일 때 JSON이 아니라 일반 텍스트로 사유를 준다
         if response.status_code != 200:

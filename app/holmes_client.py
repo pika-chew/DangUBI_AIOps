@@ -24,6 +24,7 @@ from app.bedrock import _read_prompt
 from app.config import Settings, get_settings
 from app.context.disk import DISK_ALERT, disk_evidence
 from app.context.runbook import load_runbook
+from app.context.workload import WORKLOAD_ALERTS, workload_evidence
 from app.models import Alert
 
 # Holmes에 지시문으로 보낼 파일 (순서대로)
@@ -70,8 +71,9 @@ def build_ask(
     analyzed_at: datetime | None = None,
     replay: bool = False,
     prometheus_url: str | None = None,
+    loki_url: str | None = None,
 ) -> str:
-    """시간 범위와 런북을 담고, 주소가 주어진 디스크 알람은 용량을 사전 조회한다."""
+    """시간 범위와 런북을 담고, 지원하는 알람의 근거를 사전 조회한다."""
     reference_time = (analyzed_at or datetime.now(UTC)).astimezone(UTC)
     shown = alerts[:max_alerts]
     parts = [f"분석 기준 시각(UTC): {reference_time.isoformat()}"]
@@ -85,6 +87,9 @@ def build_ask(
         if prometheus_url and alert.name == DISK_ALERT:
             evidence = disk_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
             parts.append(f"## 알람 {index}의 디스크 사전 조회\n{evidence}")
+        if prometheus_url and alert.name in WORKLOAD_ALERTS:
+            evidence = workload_evidence(get_holmes_client(), prometheus_url, loki_url, alert, start, end)
+            parts.append(f"## 알람 {index}의 워크로드 사전 조회\n{evidence}")
         if alert.name not in runbooks:
             runbook = load_runbook(runbooks_dir, alert.name)
             runbooks[alert.name] = runbook.content or f"(런북 없음: {runbook.error})"
