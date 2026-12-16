@@ -23,6 +23,7 @@ from app.analysis import Analysis
 from app.bedrock import _read_prompt
 from app.config import Settings, get_settings
 from app.context.disk import DISK_ALERT, disk_evidence
+from app.context.pod_scheduling import POD_NOT_READY_ALERT, pod_scheduling_evidence
 from app.context.runbook import load_runbook
 from app.context.workload import WORKLOAD_ALERTS, workload_evidence
 from app.models import Alert
@@ -87,6 +88,9 @@ def build_ask(
         if prometheus_url and alert.name == DISK_ALERT:
             evidence = disk_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
             parts.append(f"## 알람 {index}의 디스크 사전 조회\n{evidence}")
+        if prometheus_url and alert.name == POD_NOT_READY_ALERT:
+            evidence = pod_scheduling_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
+            parts.append(f"## 알람 {index}의 파드 배치 사전 조회\n{evidence}")
         if prometheus_url and alert.name in WORKLOAD_ALERTS:
             evidence = workload_evidence(get_holmes_client(), prometheus_url, loki_url, alert, start, end)
             parts.append(f"## 알람 {index}의 워크로드 사전 조회\n{evidence}")

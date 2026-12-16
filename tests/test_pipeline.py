@@ -508,6 +508,64 @@ def test_disk_prefetch_failure_still_calls_holmes(holmes_mode, holmes, bedrock, 
     assert "최대 감소:" not in holmes.calls[-1]["ask"]
 
 
+def test_holmes_gets_pod_scheduling_and_bound_volume_evidence(holmes_mode, holmes, bedrock):
+    event = datetime(2026, 12, 11, 9, 42, tzinfo=UTC)
+    now = event + timedelta(minutes=15)
+    labels = {"cluster": "k8s", "namespace": "dangubi-data", "pod": "db-1", "uid": "current"}
+    alert = Alert(status="firing", labels={**labels, "alertname": "KubePodNotReady"}, starts_at=event)
+
+    def series(name, labels, points):
+        return {
+            "metric": {"__name__": name, **labels},
+            "values": [[(event + timedelta(minutes=minute)).timestamp(), str(value)] for minute, value in points],
+        }
+
+    node = {"node": "k8s-worker-4"}
+    pod_rows = [
+        series("kube_pod_status_phase", {"uid": "current", "phase": "Pending"}, [(0, 1), (1, 1), (15, 1)]),
+        series("kube_pod_status_phase", {"uid": "current", "phase": "Running"}, [(16, 1)]),
+        series("kube_pod_info", {"uid": "previous", **node}, [(-1, 1)]),
+    ]
+    node_rows = [
+        series("kube_node_status_condition", {**node, "status": "true"}, [(0, 1)]),
+        series("kube_node_spec_unschedulable", node, [(-3, 0), (-2, 1), (-1, 1), (0, 1)]),
+    ]
+    volume_rows = [
+        series("kube_persistentvolumeclaim_info", {
+            "persistentvolumeclaim": "db-1-wal", "volumename": "postgresql-wal-local-worker-4",
+            "storageclass": "local-postgresql-wal",
+        }, [(0, 1)]),
+    ]
+
+    def respond(request):
+        params = request.url.params
+        assert float(params["end"]) == now.timestamp()
+        query = params["query"]
+        if "kube_pod_status_phase" in query:
+            assert 'cluster="k8s",namespace="dangubi-data",pod="db-1"' in query
+            rows = pod_rows
+        elif "kube_node_spec_unschedulable" in query:
+            assert 'node="k8s-worker-4"' in query
+            rows = node_rows
+        else:
+            assert 'uid="current"' in query and 'phase="Bound"' in query
+            rows = volume_rows
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    with respx.mock:
+        route = respx.get(PROM_RANGE).mock(side_effect=respond)
+        outcome = run([alert], now=now.timestamp())
+
+    assert outcome.method == "holmes" and outcome.error is None and bedrock.requests == []
+    assert route.call_count == 3
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "09:42 UTC" in ask and "09:57 UTC Pending" in ask and "09:58 UTC" not in ask
+    assert "09:41 UTC k8s-worker-4 (동일 이름의 이전 UID)" in ask
+    assert "Ready=true, unschedulable=1" in ask and "09:40 UTC" in ask
+    assert "db-1-wal → postgresql-wal-local-worker-4" in ask
+    assert "당시 PV nodeAffinity 원문" in ask
+
+
 @pytest.mark.parametrize("kind", ["crash", "readiness", "deployment"])
 def test_holmes_receives_scoped_workload_evidence(holmes_mode, holmes, bedrock, kind):
     event = datetime(2026, 12, 12, 0, 0, tzinfo=UTC)

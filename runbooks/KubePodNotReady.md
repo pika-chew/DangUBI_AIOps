@@ -7,6 +7,7 @@
 ## 우리 환경에서 알아둘 사실
 - `dangubi-data/dangubi-postgresql`의 각 인스턴스는 같은 워커에 Cinder 정적 데이터 PV와 로컬 WAL PV가 필요하다. GitOps에 선언된 PV 쌍의 `nodeAffinity`는 각각 `k8s-worker-3`, `k8s-worker-4`, `k8s-worker-5`다. 대상 파드의 실제 배치 제약은 PVC가 가리키는 PV에서 확인한다. (출처: `DangUBI_GitOps/manifests/data/postgresql/postgresql-cluster.yaml`, `DangUBI_GitOps/manifests/infra/storage/postgresql-cinder-pvs.yaml`, `DangUBI_GitOps/manifests/infra/storage/postgresql-wal-local-pvs.yaml`, 2026-12-15)
 - `local-postgresql-wal`은 `WaitForFirstConsumer`로 파드 배치 조건을 고려할 때까지 PVC 바인딩을 미룬다. WAL PVC의 `Pending`을 보면 파드의 스케줄링 이벤트와 함께 읽는다. (출처: `DangUBI_GitOps/manifests/infra/storage/storageclasses.yaml`, `DangUBI_GitOps/docs/storage.md`, 2026-12-15)
+- GitOps에서 `postgresql-wal-local-worker-3`, `-4`, `-5`는 각각 `k8s-worker-3`, `-4`, `-5`에만 배치되도록 선언되어 있다. 같은 이름의 PV에 바인딩된 표본을 찾으면 선언된 제약과 당시 노드의 배치 차단을 대조한다. 당시 Kubernetes API의 `nodeAffinity` 원문은 별도로 확인한다. (출처: `DangUBI_GitOps/manifests/infra/storage/postgresql-wal-local-pvs.yaml`, 2026-12-15)
 
 ## 확인 순서
 1. 알람의 `namespace`·`pod`를 `NS`·`POD`에 대입한다. `kube_pod_status_phase{namespace="NS",pod="POD"} == 1`과 `kube_pod_info{namespace="NS",pod="POD"}`를 지정된 시간 범위로 조회한다. 같은 이름의 파드가 교체됐다면 알람의 `uid`와 이전 UID를 구분하고, Pending 전후에 `node`가 찍힌 파드의 배치 노드를 확인한다. (출처: 운영 알람 규칙 · `prompts/holmes_investigation.md`)

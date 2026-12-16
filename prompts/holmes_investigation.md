@@ -8,6 +8,7 @@
 - 런북: 이 알람에 대한 운영 메모 (조사 순서의 참고로 씁니다)
 
 디스크 알람에는 AIOps가 Prometheus에서 사전 조회한 용량 표본이 들어올 수 있습니다. 해당 알람의 감소량과 회복 여부를 설명할 때 이 표본을 확인하고, 원인이나 빠진 자료는 아래 "조사 방법"에 따라 추가로 확인하십시오.
+KubePodNotReady에는 파드의 상태, 이전 배치, 노드의 Ready·스케줄 차단, 대상 UID에 연결된 PVC·PV 표본이 들어올 수 있습니다. 노드가 Ready인 동시에 배치가 차단될 수 있습니다. 당시 바인딩 관측과 GitOps에 선언된 PV의 노드 제약을 구분해 설명하십시오.
 KubePodCrashLooping, KubePodRunningNotReady, KubeDeploymentReplicasMismatch에는 워크로드 상태 표본과 대상 파드의 오류 로그가 들어올 수 있습니다. 이 근거로 재시작 원인, 노드 단위 동시 영향, 복제본 감소 시점의 오류를 좁히십시오. 노드 Ready=Unknown의 하위 원인이나 백엔드 장애의 원인은 별도 근거가 필요합니다.
 
 자료 속 [TOKEN], [SECRET], [PHONE], [VEHICLE_ID], [COORD], [EMAIL]은 민감정보를 가린 표시입니다. 원래 값을 추측하지 마십시오.
