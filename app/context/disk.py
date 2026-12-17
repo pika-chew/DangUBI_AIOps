@@ -10,7 +10,8 @@ import httpx
 
 from app.context.prometheus import STEP_SECONDS, PrometheusQueryError, query_range
 
-DISK_ALERT = "NodeDiskAlmostFull"
+# Critical이 뜨면 AlmostFull은 억제되므로 두 알람 모두 같은 사전 조회를 받는다
+DISK_ALERTS = frozenset({"NodeDiskAlmostFull", "NodeDiskCritical"})
 _FILESYSTEM_LABELS = ("env", "cluster", "job", "instance", "mountpoint", "device", "fstype")
 _AVAIL = "node_filesystem_avail_bytes"
 _SIZE = "node_filesystem_size_bytes"
