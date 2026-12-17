@@ -43,6 +43,8 @@ _HH_MM = r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])"
 TIME_IN_TEXT = re.compile(
     rf"(?P<start>{_HH_MM})(?:\s*{_RANGE_SEP}\s*(?:{_DATE})?(?P<end>{_HH_MM}))?(?:\s*\(?\s*(?P<tz>UTC|KST|Z)(?![A-Za-z]))?"
 )
+# 시각 나열에 쓰는 구분 ("04:27, 04:37", "04:27과 04:37", "04:27 및 04:37")
+LIST_SEP = re.compile(r"\s*(?:,|、|과|와|및)\s*")
 # 사건 주장과 섞이지 않도록 조회 범위만 적은 근거를 별도로 채점한다.
 _QUERY_CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d"
 _QUERY_DATETIME = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?"
@@ -53,9 +55,10 @@ QUERY_TIME_LINE = re.compile(
     rf"(?:\s*[~–-]\s*(?P<end>{_QUERY_POINT}))?\s*\.?\s*"
 )
 # 문장 안의 조회 범위: "조회 범위(06:18~22:55 UTC)", "조회 범위(12-11 17:59~12-12 00:14 UTC)",
-# "조회 범위 UTC: 23:50~00:14", "조회 범위(UTC): 17:59~00:14 전체에서", "조회 범위 2026-12-11T17:59:48Z ~ 2026-12-12T00:14:48Z"
+# "조회 범위 UTC: 23:50~00:14", "조회 범위 UTC 22:53~04:53", "조회 범위(UTC): 17:59~00:14 전체에서",
+# "조회 범위 2026-12-11T17:59:48Z ~ 2026-12-12T00:14:48Z"
 QUERY_TIME_INLINE = re.compile(
-    rf"조회\s*(?:범위|구간|기간)(?:\s*(?:시작|종료))?\s*(?:\(?\s*(?P<tz>UTC|KST)\s*\)?\s*[:：]\s*|\(\s*|(?=\d))"
+    rf"조회\s*(?:범위|구간|기간)(?:\s*(?:시작|종료))?\s*(?:\(?\s*(?P<tz>UTC|KST)\s*\)?\s*[:：]?\s*|\(\s*|(?=\d))"
     rf"(?:{_DATE})?(?P<start>{_QUERY_POINT})"
     rf"(?:\s*{_RANGE_SEP}\s*(?:{_DATE})?(?P<end>{_QUERY_POINT}))?"
 )
@@ -148,9 +151,15 @@ def allowed_times(case: Case) -> list[str]:
 
 def find_times(text: str) -> list[tuple[int, str]]:
     """답에 나온 시각을 (KST 기준 분, 원래 표기) 목록으로. UTC로 적힌 시각은 KST로 바꿔 본다."""
+    matches = list(TIME_IN_TEXT.finditer(text))
+    # "04:27, 04:37, 04:53 UTC"처럼 쉼표로 나열한 시각은 끝에 붙은 시간대를 모두 따른다
+    zones = [match.group("tz") for match in matches]
+    for index in range(len(matches) - 2, -1, -1):
+        between = text[matches[index].end() : matches[index + 1].start()]
+        if zones[index] is None and LIST_SEP.fullmatch(between):
+            zones[index] = zones[index + 1]
     found = []
-    for match in TIME_IN_TEXT.finditer(text):
-        tz = match.group("tz")
+    for match, tz in zip(matches, zones, strict=True):
         for value in (match.group("start"), match.group("end")):
             if value is None:
                 continue
