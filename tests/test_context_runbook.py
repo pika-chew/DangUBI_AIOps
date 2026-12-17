@@ -59,3 +59,10 @@ def test_missing_default_is_reported(tmp_path):
 def test_repo_has_default_runbook():
     # 레포에 _default.md가 실제로 있어야 운영에서 런북 없이 분석하는 일이 없다
     assert load_runbook(REPO_RUNBOOKS, "NoSuchAlert").source == "_default.md"
+
+
+def test_disk_critical_has_its_own_runbook():
+    # Critical이 뜨면 AlmostFull이 억제되므로 Critical 분석에도 디스크 확인 순서가 들어가야 한다
+    runbook = load_runbook(REPO_RUNBOOKS, "NodeDiskCritical")
+    assert runbook.source == "NodeDiskCritical.md"
+    assert "AlmostFull" in runbook.content and "du -x" in runbook.content

@@ -456,11 +456,12 @@ def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedro
     assert fields_of(caplog, "analysis parsed")[-1]["method"] == "holmes"
 
 
-def test_holmes_gets_disk_drop_and_recovery_for_the_alert_mount(holmes_mode, holmes, bedrock):
+@pytest.mark.parametrize("alertname", ["NodeDiskAlmostFull", "NodeDiskCritical"])
+def test_holmes_gets_disk_drop_and_recovery_for_the_alert_mount(holmes_mode, holmes, bedrock, alertname):
     event = datetime(2026, 12, 12, 12, 18, tzinfo=UTC)
     now = event + timedelta(minutes=20)
     labels = {"cluster": "openstack", "instance": "os-cmp1", "mountpoint": "/", "device": "/dev/vda2", "fstype": "ext4"}
-    alert = Alert(status="firing", labels={"alertname": "NodeDiskAlmostFull", **labels}, starts_at=event)
+    alert = Alert(status="firing", labels={"alertname": alertname, **labels}, starts_at=event)
     points = [(-2, 60), (-1, 60), (0, 57), (17, 57), (18, 71), (21, 98)]
     metrics = {"node_filesystem_avail_bytes": points, "node_filesystem_size_bytes": [(m, 500) for m, _ in points]}
     rows = [

@@ -22,7 +22,7 @@ import httpx
 from app.analysis import Analysis
 from app.bedrock import _read_prompt
 from app.config import Settings, get_settings
-from app.context.disk import DISK_ALERT, disk_evidence
+from app.context.disk import DISK_ALERTS, disk_evidence
 from app.context.facts import load_cards, select_cards
 from app.context.memory import MEMORY_ALERT, memory_evidence
 from app.context.pod_scheduling import POD_NOT_READY_ALERT, pod_scheduling_evidence
@@ -101,7 +101,7 @@ def build_ask(
     for index, alert in enumerate(shown, start=1):
         start, end = investigation_window(alert.starts_at, reference_time, replay=replay)
         parts.append(_render_alert(index, alert, start, end))
-        if prometheus_url and alert.name == DISK_ALERT:
+        if prometheus_url and alert.name in DISK_ALERTS:
             evidence = disk_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
             parts.append(f"## 알람 {index}의 디스크 사전 조회\n{evidence}")
         if prometheus_url and alert.name == MEMORY_ALERT:
