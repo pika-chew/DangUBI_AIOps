@@ -216,9 +216,14 @@ docker compose -f holmes/docker-compose.local.yaml down
 
 # 답지나 채점 규칙만 고쳤을 때: Holmes를 부르지 않고 저장된 답으로 다시 채점 (무료)
 .venv\Scripts\python.exe -m evals.run --rescore evals/results/raw/2026-12-15-1005-baseline.json
+
+# 운영과 같은 조건(사전 수집 켬) + 시각 고정 프록시 (비교 평가는 이 방식을 권장)
+# 터널을 끄고, 모니터링 VM에 직접 닿는 주소(Tailscale 등)를 원본으로 준다
+.venv\Scripts\python.exe -m evals.run --label try --repeat 3 --clamp --prometheus-url http://<모니터링 VM>:9090 --loki-url http://<모니터링 VM>:3100
 ```
 
-- 자동 채점: 형식, 시각, 용량, 필수 언급, 금지 표현, 확신도, 명령어. 원인 문장이 맞는지는 같은 이름의 `.judgments.yaml`에 1/0과 이유를 적고 `--rescore`로 표에 반영한다 ([evals/README.md](evals/README.md#원인-판정))
+- 자동 채점: 형식, 시각, 용량, 필수 언급, 금지 표현, 확신도, 명령어, 미래 조회. 원인 문장이 맞는지는 같은 이름의 `.judgments.yaml`에 1/0과 이유를 적고 `--rescore`로 표에 반영한다 ([evals/README.md](evals/README.md#원인-판정))
+- `--clamp`: 평가는 과거 알람을 다시 조사하므로, Holmes가 "지금" 자료를 보면 당시에는 없던 회복 등을 근거로 점수가 좋아진다. 프록시가 Holmes가 보는 `localhost:9090`·`3100`에 서서 조회 끝·즉시 조회 시각을 분석 시각으로 자른다. 이때 미래 조회는 참고 항목이 되어 "전 항목 통과"에 넣지 않는다 ([evals/README.md](evals/README.md#시각-고정-프록시))
 - 결과 표(md)는 커밋하고, Holmes 답 원문(`evals/results/raw/`)은 커밋하지 않는다
 - 사례는 Prometheus 보존 기간(30일)이 지나면 다시 돌릴 수 없다. 사례 파일의 `source`에 날짜를 적어 둔다
 
