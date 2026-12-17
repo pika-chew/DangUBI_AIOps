@@ -2,6 +2,7 @@
 
 import json
 import sys
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -125,6 +126,7 @@ def test_correct_answer_passes_all_checks():
         "forbidden": True,
         "confidence": True,
         "commands": True,
+        "lookahead": None,  # 조회 기록을 주지 않음
     }
     assert result.cause == "19:40에 약 2.7GB 사용"
 
@@ -189,6 +191,40 @@ def test_explicit_query_times_follow_replay_bounds(evidence, passed):
     assert result.checks["times"].passed is passed
     if not passed:
         assert "조회 범위 밖 시각" in result.checks["times"].detail
+
+
+@pytest.mark.parametrize(
+    ("cause", "passed", "detail"),
+    [
+        ("10:38→10:42 UTC 사이 2.7GB 감소", True, ""),  # = KST 19:38~19:42 (화살표 범위 뒤 UTC도 두 시각 모두에)
+        ("10:38 -> 10:42 UTC 사이 감소", True, ""),
+        ("12-12 10:38~12-12 10:42 UTC 사이 감소", True, ""),  # 끝 시각 앞에 날짜가 껴도 같은 범위
+        ("10:38→10:42 사이 감소", False, "10:38"),  # 시간대가 없으면 KST로 본다
+    ],
+)
+def test_times_with_arrow_and_dated_ranges(cause, passed, detail):
+    result = score(make_case(), answer(cause=cause, evidence=[]))
+
+    assert result.checks["times"].passed is passed
+    assert detail in result.checks["times"].detail
+
+
+@pytest.mark.parametrize(
+    ("evidence", "passed"),
+    [
+        ("메트릭 조회 범위(12-12 06:18~12-12 22:55 UTC)에서 감소 관측", True),
+        ("가용 공간 감소 (조회 범위 2026-12-12 06:18~2026-12-12 22:55 UTC)", True),
+        ("규칙 조건 만족 (조회 범위 UTC: 06:18~22:55)", True),
+        ("규칙 조건 만족 (조회 범위 UTC: 05:50~22:55)", False),
+        ("조회 범위(UTC): 06:18~22:55 전체에서 남은 공간 감소", True),
+        ("가용 공간 감소 (조회 범위 2026-12-12T06:18:37Z ~ 2026-12-12T22:55:00Z)", True),
+    ],
+)
+def test_inline_query_ranges_are_not_event_times(evidence, passed):
+    result = score(make_case(), answer(cause="19:40에 감소", evidence=[evidence]))
+
+    assert result.checks["times"].passed is passed
+    assert "근거 없는 사건 시각" not in result.checks["times"].detail
 
 
 def test_event_times_still_checked_when_query_range_is_valid():
@@ -306,12 +342,12 @@ def test_report_has_totals_and_details():
     report = render_report("baseline", runs)
 
     assert report.startswith("# 평가 결과: baseline")
-    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 6 | 21 |  |" in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | - | 6 | 21 |  |" in report
     assert "| **합계** | | 1/2 |" in report
     assert "전 항목 통과: 1/2회" in report
     assert "- 실패: 시간 초과 (300초)" in report
     assert "- 원인 (보통): 19:40에 약 2.7GB 사용" in report
-    assert "| sample | 2 | 0 | - | - | - | - | - | - | 0 | 300 |  |" in report
+    assert "| sample | 2 | 0 | - | - | - | - | - | - | - | 0 | 300 |  |" in report
 
 
 def test_report_marks_unchecked_items_with_dash():
@@ -325,7 +361,7 @@ def test_report_marks_unchecked_items_with_dash():
     report = render_report("x", runs)
 
     # 시각·용량이 답에 없으면 "-" (보지 않음), 합계에서도 빠진다
-    assert "| sample | 1 | 1 | - | - | 1 | 1 | 1 | 1 | 3 | 10 |  |" in report
+    assert "| sample | 1 | 1 | - | - | 1 | 1 | 1 | 1 | - | 3 | 10 |  |" in report
     assert "| **합계** | | 1/1 | - | - | 1/1 |" in report
 
 
@@ -350,11 +386,36 @@ def test_rescore_uses_saved_answers(tmp_path, monkeypatch):
     assert report.startswith("# 평가 결과: baseline")
     assert "- 실행: 2026-12-15 10:05 / 사례 1건, 실행 1회" in report
     assert "- 다시 채점: " in report
-    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 9 |  |" in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | - | 4 | 9 |  |" in report
     # 원문 파일의 답은 그대로, 채점 결과만 새로 쓴다
     rewritten = json.loads(raw.read_text(encoding="utf-8"))
     assert rewritten[0]["text"] == saved["text"]
     assert rewritten[0]["checks"]["times"]["passed"] is True
+
+
+def test_rescore_reads_saved_tool_queries(tmp_path, monkeypatch):
+    from evals import run
+
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [make_case()])
+    raw = tmp_path / "raw" / "2026-12-17-1013-limit.json"
+    raw.parent.mkdir()
+    query = {"tool": "grafana_loki_query", "status": "success", "start": "2026-12-12T16:55:00Z", "end": "2026-12-12T23:30:00Z"}
+    saved = {
+        "case": "sample", "attempt": 1, "text": answer(), "error": None, "tool_names": ["grafana_loki_query"], "tool_calls": 1,
+        "tool_errors": 0, "input_tokens": 1, "cached_tokens": 0, "output_tokens": 1, "latency_ms": 1000,
+        "tool_queries": [query], "checks": {},
+    }  # fmt: skip
+    raw.write_text(json.dumps([saved]), encoding="utf-8")
+
+    assert run.rescore(raw) == 0
+
+    report = (tmp_path / "2026-12-17-1013-limit.md").read_text(encoding="utf-8")
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 1 | 1 |  |" in report
+    assert "- 미래 조회 0: 분석 시각 22:55:00 UTC 이후 조회: grafana_loki_query 끝 23:30:00 UTC" in report
+    rewritten = json.loads(raw.read_text(encoding="utf-8"))
+    assert rewritten[0]["tool_queries"] == [query]  # 다시 써도 조회 기록이 남는다
+    assert rewritten[0]["checks"]["lookahead"]["passed"] is False
 
 
 def test_eval_passes_case_reference_time_to_holmes(tmp_path, monkeypatch):
@@ -384,6 +445,39 @@ def test_eval_passes_case_reference_time_to_holmes(tmp_path, monkeypatch):
 
     assert run.main() == 0
     assert asks == ["replay ask"]
+
+
+def test_eval_passes_prefetch_urls_only_when_given(tmp_path, monkeypatch):
+    from evals import run
+
+    case = make_case()
+    seen = []
+
+    def build_ask(alerts, runbooks_dir, max_alerts, *, analyzed_at, replay, prometheus_url=None, loki_url=None):
+        seen.append((prometheus_url, loki_url))
+        return "ask"
+
+    monkeypatch.setenv("HOLMES_API_KEY", "test-holmes-key")
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [case])
+    monkeypatch.setattr(run, "build_ask", build_ask)
+    monkeypatch.setattr(run, "investigate", lambda client, settings, prompt, ask: run.HolmesResult(text=answer()))
+
+    argv = ["evals.run", "--label", "pre", "--prometheus-url", "http://prom:9090", "--loki-url", "http://loki:3100"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert run.main() == 0
+    monkeypatch.setattr(sys, "argv", ["evals.run", "--label", "off"])
+    assert run.main() == 0
+
+    assert seen == [("http://prom:9090", "http://loki:3100"), (None, None)]
+
+
+def test_eval_rejects_loki_url_without_prometheus(monkeypatch):
+    from evals import run
+
+    monkeypatch.setattr(sys, "argv", ["evals.run", "--label", "x", "--loki-url", "http://loki:3100"])
+    with pytest.raises(SystemExit):
+        run.main()
 
 
 # ---------- 원인 판정 파일 ----------
@@ -418,8 +512,8 @@ def test_rescore_shows_judgments(tmp_path, monkeypatch):
 
     report = (tmp_path / "2026-12-15-1005-baseline.md").read_text(encoding="utf-8")
     assert "판정 테스트" in report
-    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 9 | 1 |" in report
-    assert "| sample | 2 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 9 | 0 |" in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | - | 4 | 9 | 1 |" in report
+    assert "| sample | 2 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | - | 4 | 9 | 0 |" in report
     assert "| | | 1/2 |" in report  # 합계 줄 끝: 원인 판정 1/2
     assert "- 원인 판정 0: 시각을 알람 시각으로 씀" in report
 
@@ -457,3 +551,36 @@ def test_committed_judgment_files_load(path):
     judgments = load_judgments(path)
     case_ids = {case.id for case in load_cases()}
     assert {case for case, _ in judgments.items} <= case_ids
+
+
+# ---------- 미래 조회 (분석 시각 2026-12-12T22:55:00Z) ----------
+
+
+def q(tool="grafana_loki_query", end="2026-12-12T22:55:00Z", status="success"):
+    return SimpleNamespace(tool=tool, status=status, start="2026-12-12T16:55:00Z", end=end)
+
+
+@pytest.mark.parametrize(
+    "queries, passed, detail",
+    [
+        ([q(), q("execute_prometheus_range_query", "2026-12-12T22:55:59Z")], True, ""),  # 1분 이내는 허용
+        ([q(end="2026-12-12T23:10:00Z")], False, "grafana_loki_query 끝 23:10:00 UTC"),
+        ([q(end="2026-12-13T08:00:00+09:00")], False, "grafana_loki_query 끝 23:00:00 UTC"),  # KST로 적어도 UTC로 비교
+        ([q(end="2026-12-13T07:00:00+09:00")], True, ""),
+        ([q(end=None)], False, "끝 없음 (현재 시각 기준)"),
+        ([q(end="-3600")], False, "끝 -3600 (현재 시각 기준)"),
+        ([q("execute_prometheus_instant_query", None, "success")], False, "항상 현재 시각 조회"),
+        ([q("execute_prometheus_instant_query", None, "error")], True, ""),  # 받은 자료가 없다
+        ([q("TodoWrite", None)], True, ""),
+        ([], True, ""),
+    ],
+)
+def test_lookahead(queries, passed, detail):
+    check = score(make_case(), answer(), tool_queries=queries).checks["lookahead"]
+    assert check.passed is passed
+    assert detail in check.detail
+
+
+def test_lookahead_skipped_without_record():
+    check = score(make_case(), answer()).checks["lookahead"]
+    assert check.passed is None and check.detail == "조회 기록 없음"

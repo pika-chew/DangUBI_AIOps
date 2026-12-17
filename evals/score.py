@@ -11,23 +11,35 @@ LLM으로 채점하지 않는다: 돈이 들고 판정이 흔들린다. 자동�
 - forbidden: 나오면 안 되는 말(실제로 틀렸던 표현)이 없나
 - confidence: 확신도가 상한 이하인가
 - commands: 걸러진(상태를 바꾸는) 명령어가 없나
+- lookahead: 도구 조회가 분석 시각 이후(미래)를 보지 않았나. 재현 평가에서 미래 자료를 보면
+  운영에서는 얻을 수 없는 근거로 점수가 좋아진다. 조회 인자 기록이 없는 옛 결과는 보지 않음
 """
 
 import re
 from dataclasses import dataclass, field
+from typing import Protocol
 from datetime import UTC, datetime, timedelta, timezone
 
 from app.analysis import Analysis, parse_analysis
 from evals.case import Case
 
 KST = timezone(timedelta(hours=9))
-CHECK_NAMES = ("format", "times", "amounts", "mention", "forbidden", "confidence", "commands")
+CHECK_NAMES = ("format", "times", "amounts", "mention", "forbidden", "confidence", "commands", "lookahead")
+# 조회 끝이 분석 시각보다 이만큼까지 늦은 것은 허용한다 (분 단위 반올림)
+LOOKAHEAD_TOLERANCE = timedelta(minutes=1)
+# 시각을 받지 않고 항상 "지금"을 조회하는 도구 (Holmes 0.49.0)
+NOW_ONLY_TOOLS = {"execute_prometheus_instant_query"}
+# 시각을 받는 조회 도구. 여기에 없는 도구(TodoWrite 등)는 보지 않는다
+WINDOW_TOOLS = {"execute_prometheus_range_query", "grafana_loki_query"}
 CONFIDENCE_ORDER = {"낮음": 0, "보통": 1, "높음": 2}
 # 앞뒤가 숫자가 아닌 H:MM / HH:MM (12-13 같은 날짜, 10:35:00의 초는 시각으로 보지 않는다).
-# "11:18~12:18 UTC"처럼 범위 뒤에 붙은 시간대는 두 시각 모두에 적용한다. 시간대가 없으면 지시문대로 KST로 본다
+# "11:18~12:18 UTC"처럼 범위 뒤에 붙은 시간대는 두 시각 모두에 적용한다. 시간대가 없으면 지시문대로 KST로 본다.
+# 범위는 ~, -, →로 잇고, 끝 시각 앞에 날짜가 끼기도 한다 ("10:33→10:42 UTC", "17:59~12-12 00:14 UTC")
+_RANGE_SEP = r"(?:[~\-–→]|->)"
+_DATE = r"(?:\d{4}-)?\d{1,2}-\d{1,2}\s+"
 _HH_MM = r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])"
 TIME_IN_TEXT = re.compile(
-    rf"(?P<start>{_HH_MM})(?:\s*[~\-–]\s*(?P<end>{_HH_MM}))?(?:\s*\(?\s*(?P<tz>UTC|KST|Z)(?![A-Za-z]))?"
+    rf"(?P<start>{_HH_MM})(?:\s*{_RANGE_SEP}\s*(?:{_DATE})?(?P<end>{_HH_MM}))?(?:\s*\(?\s*(?P<tz>UTC|KST|Z)(?![A-Za-z]))?"
 )
 # 사건 주장과 섞이지 않도록 조회 범위만 적은 근거를 별도로 채점한다.
 _QUERY_CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d"
@@ -38,9 +50,12 @@ QUERY_TIME_LINE = re.compile(
     rf"(?:\((?P<tz>UTC|KST)\))?\s*[:：]\s*(?P<start>{_QUERY_POINT})"
     rf"(?:\s*[~–-]\s*(?P<end>{_QUERY_POINT}))?\s*\.?\s*"
 )
+# 문장 안의 조회 범위: "조회 범위(06:18~22:55 UTC)", "조회 범위(12-11 17:59~12-12 00:14 UTC)",
+# "조회 범위 UTC: 23:50~00:14", "조회 범위(UTC): 17:59~00:14 전체에서", "조회 범위 2026-12-11T17:59:48Z ~ 2026-12-12T00:14:48Z"
 QUERY_TIME_INLINE = re.compile(
-    rf"조회\s*(?:범위|구간|기간)(?:\s*(?:시작|종료))?\s*\(\s*(?P<start>{_QUERY_POINT})"
-    rf"(?:\s*[~–-]\s*(?P<end>{_QUERY_POINT}))?\s*\)"
+    rf"조회\s*(?:범위|구간|기간)(?:\s*(?:시작|종료))?\s*(?:\(?\s*(?P<tz>UTC|KST)\s*\)?\s*[:：]\s*|\(\s*|(?=\d))"
+    rf"(?:{_DATE})?(?P<start>{_QUERY_POINT})"
+    rf"(?:\s*{_RANGE_SEP}\s*(?:{_DATE})?(?P<end>{_QUERY_POINT}))?"
 )
 # 2.7GB, 14 GiB, 2,700MB, 1.2 TB. 뒤에 영문이 붙으면(GBps 등) 제외. 한글 조사(가, 를)는 붙어도 된다.
 # 초당 속도(2 MB/s)는 용량이 아니므로 뺀다
@@ -49,6 +64,14 @@ AMOUNT_IN_TEXT = re.compile(
 )
 UNIT_TO_GB = {"TB": 1000, "TiB": 1024, "GB": 1, "GiB": 1, "G": 1, "MB": 0.001, "MiB": 0.001}
 UTC_TO_KST_MIN = 9 * 60
+
+
+class ToolQuery(Protocol):
+    """app.holmes_client.ToolQuery 모양. 옛 운영 체크아웃으로 돌려도 import 없이 쓰도록 모양만 맞춘다."""
+
+    tool: str
+    status: str
+    end: str | None
 
 
 @dataclass
@@ -70,8 +93,11 @@ class CaseScore:
         return all(check.passed is not False for check in self.checks.values())
 
 
-def score(case: Case, text: str | None, error: str | None = None) -> CaseScore:
-    """Holmes 최종 답변을 채점한다. 파싱할 수 없으면 형식만 실패로 기록한다."""
+def score(case: Case, text: str | None, error: str | None = None, tool_queries: list[ToolQuery] | None = None) -> CaseScore:
+    """Holmes 최종 답변을 채점한다. 파싱할 수 없으면 형식만 실패로 기록한다.
+
+    tool_queries가 None이면(조회 인자를 남기지 않던 옛 결과) 미래 조회는 보지 않는다.
+    """
     result = CaseScore(case_id=case.id)
     parsed = parse_analysis(text) if text is not None else None
     if parsed is None or parsed.analysis is None:
@@ -94,6 +120,7 @@ def score(case: Case, text: str | None, error: str | None = None) -> CaseScore:
         "forbidden": check_forbidden(case, everything),
         "confidence": check_confidence(case, analysis),
         "commands": Check(not parsed.blocked_commands, f"걸러짐 {len(parsed.blocked_commands)}개" if parsed.blocked_commands else ""),
+        "lookahead": check_lookahead(case, tool_queries),
     }
     return result
 
@@ -178,6 +205,40 @@ def _query_time_in_window(value: str, default_zone: str | None, start: datetime,
     first = start.astimezone(zone).replace(second=0, microsecond=0)
     offset = (_minutes(clock) - first.hour * 60 - first.minute) % (24 * 60)
     return first + timedelta(minutes=offset) <= end
+
+
+def check_lookahead(case: Case, queries: list[ToolQuery] | None) -> Check:
+    if queries is None:
+        return Check(None, "조회 기록 없음")
+    limit = case.analyzed_at_utc + LOOKAHEAD_TOLERANCE
+    found = []
+    for query in queries:
+        if query.tool in NOW_ONLY_TOOLS:
+            # 실패한 즉시 조회는 받은 자료가 없으니 미래를 본 것이 아니다
+            if query.status == "success":
+                found.append(f"{query.tool} (항상 현재 시각 조회)")
+            continue
+        if query.tool not in WINDOW_TOOLS:
+            continue
+        end = _absolute(query.end)
+        if end is None:
+            found.append(f"{query.tool} 끝 {query.end or '없음'} (현재 시각 기준)")
+        elif end > limit:
+            found.append(f"{query.tool} 끝 {end.strftime('%H:%M:%S')} UTC")
+    if not found:
+        return Check(True)
+    return Check(False, f"분석 시각 {case.analyzed_at_utc.strftime('%H:%M:%S')} UTC 이후 조회: " + ", ".join(dict.fromkeys(found)))
+
+
+def _absolute(value: str | None) -> datetime | None:
+    """RFC3339 시각만 절대 시각으로 본다. 없거나 상대 초(-3600)면 Holmes가 지금 기준으로 계산하므로 None."""
+    if not value or not re.match(r"\d{4}-\d{2}-\d{2}T", value):
+        return None
+    try:
+        point = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (point if point.tzinfo else point.replace(tzinfo=UTC)).astimezone(UTC)
 
 
 def check_amounts(case: Case, text: str) -> Check:
