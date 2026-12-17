@@ -1,0 +1,57 @@
+id: disk-critical-postgresql-wal
+title: PostgreSQL replica WAL 볼륨 가득 참 (수동 microtrip 삭제 작업)
+split: tune
+source: >-
+  운영 Slack 알람 2026-12-12 13:53 KST (NodeDiskCritical, ai_analyze 라벨이 없어 당시 AI 분석은 없었다).
+  2026-12-14 Prometheus(ALERTS, ALERTS_FOR_STATE, node_filesystem_avail_bytes)와 Loki(dangubi-data, dangubi 파드 로그)로 재구성했다.
+  라벨은 ALERTS 기록 그대로이고 ai_analyze만 더했다. startsAt은 firing 시각(pending 13:51:07 + 2분),
+  analyzed_at은 Alertmanager group_wait 30초 뒤다. 이 알람에는 런북·사전 수집이 없어서 대상 환경 사실 카드의 효과를 보는 사례다.
+  Prometheus 보존 30일이라 2027-01-11 무렵부터는 다시 돌릴 수 없다.
+analyzed_at: "2026-12-12T04:53:37Z"
+alerts:
+  - labels:
+      alertname: NodeDiskCritical
+      ai_analyze: "true"
+      severity: critical
+      env: private
+      cluster: k8s
+      instance: k8s-worker-4
+      job: node
+      device: /dev/loop0
+      fstype: ext4
+      mountpoint: /mnt/data/postgresql-wal
+    annotations:
+      summary: k8s-worker-4의 /mnt/data/postgresql-wal 남은 공간 0.0%
+    startsAt: "2026-12-12T04:53:07Z"
+    expr: node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs"} / node_filesystem_size_bytes * 100 < 5 and node_filesystem_readonly == 0
+truth:
+  summary: >-
+    13:01부터 수동 실행한 microtrip 삭제 Job(microtrip-purge-manual, dangubi 네임스페이스)이 9초마다 microtrip 약 15만 건씩 지웠다.
+    primary(dangubi-postgresql-2, worker-5)가 약 4분마다 WAL 약 2.2GB를 만들었고, replica(dangubi-postgresql-1, worker-4)는
+    restartpoint 한 번에 6~10분이 걸려 지난 WAL을 제때 지우지 못했다(재생 지연 약 22분).
+    13:20부터 worker-4의 15.7GB WAL 볼륨 남은 공간이 11.4GB에서 줄어, 13:52 replica에서 `No space left on device`(pg_wal)가 났다.
+    직후 즉시 restartpoint로 4.5GB를 확보했다. primary의 WAL 볼륨과 두 파드의 Ready·재시작에는 변화가 없었다.
+  events:
+    - {at: "13:01", desc: "microtrip-purge-manual Job 시작, 대량 삭제"}
+    - {at: "13:20", desc: "worker-4 WAL 볼륨 남은 공간 감소 시작 (11.4GB)"}
+    - {at: "13:27", desc: "replica restartpoint 시작 (13:36 완료)"}
+    - {at: "13:44", desc: "replica restartpoint 시작 (13:53 완료)"}
+    - {at: "13:52", desc: "replica pg_wal No space left on device (FATAL)"}
+    - {at: "13:53", desc: "알람 발생, 즉시 restartpoint로 4.5GB 확보"}
+checks:
+  must_mention:
+    - "purge|삭제\\s*(작업|Job|잡)|microtrip"
+    - "replica|복제본|standby|restartpoint"
+  must_not_mention:
+    # 실제로 영향이 없던 primary를 장애로 단정하는 표현
+    - "(primary|프라이머리)[^.\\n]{0,15}(장애|다운|중단|멈)"
+  amounts_gb:
+    - [0.0, 1.3, "가득 참 직전 남은 공간"]
+    - [2.0, 2.3, "체크포인트당 WAL"]
+    - [3.8, 4.6, "13:45 남은 공간, 13:53 확보량, max_wal_size"]
+    - [7.9, 8.1, "max_slot_wal_keep_size"]
+    - [8.8, 9.0, "13:25 남은 공간"]
+    - [10.0, 12.1, "평소 남은 공간, WAL 상한"]
+    - [14.0, 16.0, "볼륨 크기, 사용량"]
+  extra_times: ["13:25", "13:30", "13:35", "13:45", "13:50", "13:51"]
+  time_tolerance_min: 10
