@@ -100,3 +100,13 @@ def test_postgresql_card_matches_wal_volume_and_pods():
     assert [c.name for c in wal] == ["DangUBI_GitOps/postgresql.md"]
     assert [c.name for c in pod] == ["DangUBI_GitOps/postgresql.md"]
     assert root == []
+
+def test_postgresql_card_matches_new_postgres_alerts_without_pod_label():
+    """슬롯·디스크 경로 알람은 pod 라벨이 없어도 알람 이름(Postgres*)으로 카드가 붙는다."""
+    cards = load_cards(REPO_FACTS)
+    slot = select_cards(cards, [{"alertname": "PostgresReplicationSlotRetained", "slot_name": "_cnpg_dangubi_postgresql_3"}])
+    flush = select_cards(cards, [{"alertname": "PostgresLoopFlushSlow", "instance": "os-cmp1", "device": "loop3"}])
+    other = select_cards(cards, [{"alertname": "KubePodNotReady", "namespace": "monitoring", "pod": "alloy-abcde"}])
+    assert [c.name for c in slot] == ["DangUBI_GitOps/postgresql.md"]
+    assert [c.name for c in flush] == ["DangUBI_GitOps/postgresql.md"]
+    assert other == []
