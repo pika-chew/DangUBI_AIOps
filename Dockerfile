@@ -29,6 +29,7 @@ WORKDIR /app
 COPY app/ app/
 COPY prompts/ prompts/
 COPY runbooks/ runbooks/
+COPY facts/ facts/
 COPY config/ config/
 
 ENV PATH="/opt/venv/bin:$PATH" \

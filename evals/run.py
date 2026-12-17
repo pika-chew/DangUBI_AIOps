@@ -47,6 +47,7 @@ CHECK_LABELS = {
     "forbidden": "금지 표현",
     "confidence": "확신도",
     "commands": "명령어",
+    "lookahead": "미래 조회",
 }
 # 1: 통과, 0: 실패, -: 이 사례에서는 보지 않음 (합계를 셀 때 그대로 더할 수 있게 숫자로 쓴다)
 MARK = {True: "1", False: "0", None: "-"}
@@ -62,6 +63,9 @@ def main() -> int:
     parser.add_argument("--url", default="http://127.0.0.1:5050")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--max-alerts", type=int, default=3)
+    # 운영은 PROMETHEUS_URL이 있으면 알람별 증거를 미리 조회해 질문에 붙인다. 평가도 같게 하려면 주소를 준다
+    parser.add_argument("--prometheus-url", help="주면 사전 수집을 켠다 (예: http://10.20.0.140:9090)")
+    parser.add_argument("--loki-url", help="워크로드 사전 수집이 로그를 읽을 주소 (예: http://10.20.0.140:3100)")
     args = parser.parse_args()
 
     if args.rescore:
@@ -72,6 +76,14 @@ def main() -> int:
         parser.error('재현 분석을 지원하는 운영 체크아웃을 사용하세요. 예: PYTHONPATH="../DangUBI_AIOps:." python -P -m evals.run')
 
     api_key = os.environ.get("HOLMES_API_KEY")
+    if args.loki_url and not args.prometheus_url:
+        parser.error("--loki-url은 --prometheus-url과 같이 줘야 사전 수집이 켜집니다")
+    # 주소를 준 경우만 넘긴다 (사전 수집이 없던 옛 운영 체크아웃으로도 돌 수 있게)
+    prefetch = {key: value for key, value in (("prometheus_url", args.prometheus_url), ("loki_url", args.loki_url)) if value}
+    if prefetch and not prefetch.keys() <= signature(build_ask).parameters.keys():
+        parser.error("이 운영 체크아웃의 build_ask는 사전 수집을 지원하지 않습니다")
+    print(f"사전 수집: {'켬 (' + args.prometheus_url + ')' if prefetch else '끔'}", flush=True)
+
     if not api_key:
         print("HOLMES_API_KEY 환경 변수가 없습니다", file=sys.stderr)
         return 2
@@ -98,12 +110,14 @@ def main() -> int:
                 args.max_alerts,
                 analyzed_at=case.analyzed_at_utc,
                 replay=True,
+                **prefetch,
             )
             for attempt in range(1, args.repeat + 1):
                 print(f"[{case.id} #{attempt}] 조사 중...", flush=True)
                 result = investigate(client, settings, system_prompt, ask)
-                scored = score(case, result.text, result.error)
-                runs.append({"case": case, "attempt": attempt, "holmes": result, "score": scored})
+                # 조회 인자를 남기기 전의 운영 코드로 돌리면 tool_queries가 없다 (그때는 미래 조회를 보지 않음)
+                scored = score(case, result.text, result.error, getattr(result, "tool_queries", None))
+                runs.append({"case": case, "attempt": attempt, "holmes": result, "queries": getattr(result, "tool_queries", None), "score": scored})
                 print(f"  {_summary_line(scored, result)}", flush=True)
 
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
@@ -146,8 +160,10 @@ def rescore(raw_path: Path) -> int:
             output_tokens=item["output_tokens"],
             latency_ms=item["latency_ms"],
         )
+        # 조회 인자를 남기기 전의 원문에는 tool_queries가 없다. 그때는 미래 조회를 보지 않는다
+        queries = [SimpleNamespace(**query) for query in item["tool_queries"]] if "tool_queries" in item else None
         case = cases[item["case"]]
-        runs.append({"case": case, "attempt": item["attempt"], "holmes": holmes, "score": score(case, holmes.text, holmes.error)})
+        runs.append({"case": case, "attempt": item["attempt"], "holmes": holmes, "queries": queries, "score": score(case, holmes.text, holmes.error, queries)})
 
     report = RESULTS_DIR / f"{stem}.md"
     judgments = load_judgments(RESULTS_DIR / f"{stem}.judgments.yaml")
@@ -262,6 +278,8 @@ def _raw(run: dict) -> dict:
         "cached_tokens": holmes.cached_tokens,
         "output_tokens": holmes.output_tokens,
         "latency_ms": holmes.latency_ms,
+        # 기록이 없던 결과는 다시 저장해도 키를 만들지 않는다 (빈 목록이면 "조회 없음"으로 잘못 채점된다)
+        **({"tool_queries": [vars(query).copy() for query in run["queries"]]} if run.get("queries") is not None else {}),
         "checks": {name: {"passed": check.passed, "detail": check.detail} for name, check in scored.checks.items()},
     }
 

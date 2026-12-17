@@ -58,7 +58,7 @@ pipeline {
 
         // 이미지별로 "이 경로가 바뀌면 다시 빌드"하는 목록 (git diff 경로, 공백으로 구분)
         // 각 Dockerfile이 COPY하는 것과 맞춘다. config/는 에이전트가 통째로 넣으므로 masking.yaml도 포함된다
-        AGENT_PATHS      = 'Dockerfile .dockerignore requirements.txt app prompts runbooks config'
+        AGENT_PATHS      = 'Dockerfile .dockerignore requirements.txt app prompts runbooks facts config'
         LITELLM_PATHS    = 'llm_proxy .dockerignore app/__init__.py app/masking.py config/masking.yaml'
 
         // ===== infra 레포 갱신 (main에 직접 push) =====
