@@ -89,3 +89,14 @@ def test_repo_cards_are_valid():
     paths = sorted(REPO_FACTS.rglob("*.md"))
     assert paths
     assert len(load_cards(REPO_FACTS)) == len(paths)
+
+
+def test_postgresql_card_matches_wal_volume_and_pods():
+    """WAL 볼륨 알람(노드 라벨)과 PostgreSQL 파드 알람 모두에 붙고, 같은 마운트가 아닌 노드 디스크 알람에는 붙지 않는다."""
+    cards = load_cards(REPO_FACTS)
+    wal = select_cards(cards, [{"instance": "k8s-worker-4", "mountpoint": "/mnt/data/postgresql-wal"}])
+    pod = select_cards(cards, [{"namespace": "dangubi-data", "pod": "dangubi-postgresql-1"}])
+    root = select_cards(cards, [{"instance": "k8s-worker-4", "mountpoint": "/"}])
+    assert [c.name for c in wal] == ["DangUBI_GitOps/postgresql.md"]
+    assert [c.name for c in pod] == ["DangUBI_GitOps/postgresql.md"]
+    assert root == []
