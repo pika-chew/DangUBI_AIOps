@@ -1,11 +1,11 @@
 # KubeJobFailed
-> 마지막 확인: 2026-12-16 · 관련 평가 사례: job-daily-pipeline-failed-steps
+> 마지막 확인: 2026-12-17 · 관련 평가 사례: job-daily-pipeline-failed-steps
 
 ## 이 알람의 뜻
 - `kube_job_failed{condition="true"} == 1`이면 대기 시간 없이 발화한다. Job의 최종 `Failed` 조건을 본다. 실패 Job이 TTL로 삭제되면 알람 시계열이 사라질 수 있으므로 이후 실행 결과로 복구 여부를 확인한다. (출처: 운영 Prometheus `/api/v1/rules?type=alert`, 2026-12-15 · `DangUBI_Infra/ansible/roles/monitoring/files/rules/kubernetes.yml`)
 
 ## 우리 환경에서 알아둘 사실
-- `dangubi`의 `daily-pipeline`은 매일 03:00 KST에 전날(KST) 데이터를 처리한다. `dailyJob` 순서는 reconcile → 복사 대기 → ingest → microtrip 검사 → score → microtrip 삭제다. 선언된 `backoffLimit`은 0, 실행 제한은 7,200초, 종료 후 정리 TTL은 3,600초다. (출처: `DangUBI_GitOps/manifests/workloads/cronjob/daily-pipeline.yaml`, 2026-12-15)
+- `dangubi`의 `daily-pipeline`은 매일 02:00 KST(2026-12-16부터. 그 전에는 03:00 KST)에 전날(KST) 데이터를 처리한다. `dailyJob` 순서는 reconcile → 복사 대기 → ingest → microtrip 검사 → score → microtrip 삭제다. 선언된 `backoffLimit`은 0, 실행 제한은 7,200초, 종료 후 정리 TTL은 3,600초다. (출처: `DangUBI_GitOps/manifests/workloads/cronjob/daily-pipeline.yaml`, 2026-12-17 · 일정 변경 커밋 `7ce6a0d`)
 - 파이프라인 직접 실행 예시는 `daily-pipeline-manual-*` 또는 날짜 지정 `daily-pipeline-YYYYMMDD`다. 운영 이력에 `reconcile-manual-*`도 관측됐다. 단독 `reconcile` 템플릿은 스케줄이 중지돼 있고, `reconcileJob`에 `targetDate=YYYY-MM-DD`(UTC)를 인자로 넘겨야 한다. 실행 종류와 처리 날짜는 실제 Job의 소유자와 인자에서 확인한다. (출처: `DangUBI_GitOps/manifests/workloads/cronjob/daily-pipeline.yaml`, `reconcile.yaml` · 운영 Prometheus `ALERTS`, 2026-12-15)
 
 ## 확인 순서

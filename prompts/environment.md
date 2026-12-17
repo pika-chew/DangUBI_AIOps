@@ -58,7 +58,7 @@
 
 1. 수집 (AWS): 차량 단말 → IoT Core → Lambda(검증·정규화) → Firehose → S3 원본 → SQS 작업 큐 (5번 실패한 메시지는 DLQ로)
 2. 보관 (collector, K8s dangubi, 상시): SQS를 polling해 S3 파일(.jsonl.gz)을 받아 OpenStack Swift에 그대로 저장합니다. DB에는 쓰지 않습니다.
-3. 배치 (cronjob, K8s dangubi, 매일 03:00 KST dailyJob):
+3. 배치 (cronjob, K8s dangubi, 매일 02:00 KST dailyJob. 2026-12-15까지는 03:00 KST):
    reconcile(S3와 Swift 목록 비교, Swift에 없는 파일은 SQS로 다시 넣음) → ingest(Swift 파일을 PostgreSQL에 적재) → microtrip 검사 → 점수 계산 → 오래된 microtrip 삭제
    - 점수 리포트와 운전 이벤트는 PostgreSQL의 outbox 테이블에 함께 기록합니다.
    - 이 배치는 아직 개발 중이라 운영에서 일부 단계가 동작하지 않을 수 있습니다. cronjob 실패를 다른 구성 요소의 장애로 단정하기 전에 로그의 오류 문구를 먼저 확인하십시오.
