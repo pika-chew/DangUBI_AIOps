@@ -4,13 +4,14 @@
 주고받으며 Prometheus·Loki를 조회한다. 에이전트는 그 중간 과정에 끼지 않는다.
 
 - additional_system_prompt: 조사 지시문(holmes_investigation.md) + 인프라 환경 설명(environment.md)
-- ask: 알람 내용(이름, 라벨, 설명, 발생 시각, 규칙 식) + 런북
+- ask: 알람 내용(이름, 라벨, 설명, 발생 시각, 규칙 식) + 런북 + 대상 알람의 사전 조회 자료
 
 실패해도 예외를 던지지 않고 error에 사유를 담아 돌려준다. pipeline은 이 사유로 1단계 방식으로 전환한다.
 """
 
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -18,9 +19,14 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 # 1단계 시스템 프롬프트와 같은 규칙으로 읽는다 (없거나 비어 있으면 SystemPromptError)
+from app.analysis import Analysis
 from app.bedrock import _read_prompt
 from app.config import Settings, get_settings
+from app.context.disk import DISK_ALERT, disk_evidence
+from app.context.memory import MEMORY_ALERT, memory_evidence
+from app.context.pod_scheduling import POD_NOT_READY_ALERT, pod_scheduling_evidence
 from app.context.runbook import load_runbook
+from app.context.workload import WORKLOAD_ALERTS, workload_evidence
 from app.models import Alert
 
 # Holmes에 지시문으로 보낼 파일 (순서대로)
@@ -59,16 +65,39 @@ def get_holmes_client() -> httpx.Client:
     return httpx.Client()
 
 
-def build_ask(alerts: list[Alert], runbooks_dir: Path, max_alerts: int) -> str:
-    """Holmes에 보낼 질문 글. 메트릭·로그는 넣지 않는다 (Holmes가 직접 조회한다)."""
+def build_ask(
+    alerts: list[Alert],
+    runbooks_dir: Path,
+    max_alerts: int,
+    *,
+    analyzed_at: datetime | None = None,
+    replay: bool = False,
+    prometheus_url: str | None = None,
+    loki_url: str | None = None,
+) -> str:
+    """시간 범위와 런북을 담고, 지원하는 알람의 근거를 사전 조회한다."""
+    reference_time = (analyzed_at or datetime.now(UTC)).astimezone(UTC)
     shown = alerts[:max_alerts]
-    parts = []
+    parts = [f"분석 기준 시각(UTC): {reference_time.isoformat()}"]
     if len(alerts) > len(shown):
         parts.append(f"이 묶음에는 알람이 {len(alerts)}건 있으며, 앞의 {len(shown)}건만 적었습니다.")
 
     runbooks: dict[str, str] = {}  # 같은 알람 이름이면 런북을 한 번만 넣는다
     for index, alert in enumerate(shown, start=1):
-        parts.append(_render_alert(index, alert))
+        start, end = investigation_window(alert.starts_at, reference_time, replay=replay)
+        parts.append(_render_alert(index, alert, start, end))
+        if prometheus_url and alert.name == DISK_ALERT:
+            evidence = disk_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
+            parts.append(f"## 알람 {index}의 디스크 사전 조회\n{evidence}")
+        if prometheus_url and alert.name == MEMORY_ALERT:
+            evidence = memory_evidence(get_holmes_client(), prometheus_url, alert, start, end)
+            parts.append(f"## 알람 {index}의 노드 메모리 사전 조회\n{evidence}")
+        if prometheus_url and alert.name == POD_NOT_READY_ALERT:
+            evidence = pod_scheduling_evidence(get_holmes_client(), prometheus_url, alert.labels, start, end, alert.starts_at)
+            parts.append(f"## 알람 {index}의 파드 배치 사전 조회\n{evidence}")
+        if prometheus_url and alert.name in WORKLOAD_ALERTS:
+            evidence = workload_evidence(get_holmes_client(), prometheus_url, loki_url, alert, start, end)
+            parts.append(f"## 알람 {index}의 워크로드 사전 조회\n{evidence}")
         if alert.name not in runbooks:
             runbook = load_runbook(runbooks_dir, alert.name)
             runbooks[alert.name] = runbook.content or f"(런북 없음: {runbook.error})"
@@ -79,12 +108,22 @@ def build_ask(alerts: list[Alert], runbooks_dir: Path, max_alerts: int) -> str:
     return "\n\n".join(parts)
 
 
-def _render_alert(index: int, alert: Alert) -> str:
+def investigation_window(starts_at: datetime, analyzed_at: datetime, *, replay: bool) -> tuple[datetime, datetime]:
+    """Holmes 질문과 평가 채점에 같은 조회 범위를 적용한다."""
+    if starts_at.tzinfo is None:
+        starts_at = starts_at.replace(tzinfo=UTC)
+    end = analyzed_at if replay else min(analyzed_at, starts_at + timedelta(minutes=30))
+    return min(starts_at, end) - timedelta(hours=6), end
+
+
+def _render_alert(index: int, alert: Alert, start: datetime, end: datetime) -> str:
     labels = ", ".join(f"{k}={v}" for k, v in sorted(alert.labels.items()) if k not in HIDDEN_LABELS)
     lines = [
         f"# 알람 {index}: {alert.name}",
         # 도구의 시간 인자가 RFC3339(UTC)라서 UTC로 준다
         f"- 발생 시각(UTC): {alert.starts_at.isoformat()}",
+        f"- 조회 시작(UTC): {start.astimezone(UTC).isoformat()}",
+        f"- 조회 종료(UTC): {end.astimezone(UTC).isoformat()}",
         f"- 라벨: {labels or '(없음)'}",
     ]
     for key, value in sorted(alert.annotations.items()):
@@ -101,6 +140,21 @@ def alert_expr(alert: Alert) -> str | None:
     return values[0] if values else None
 
 
+def _response_format() -> dict:
+    schema = Analysis.model_json_schema()
+    for obj in (schema, *schema.get("$defs", {}).values()):
+        properties = obj["properties"]
+        obj["required"] = list(properties)
+        obj["additionalProperties"] = False
+        for field in properties.values():
+            # Bedrock은 minLength를 지원하지 않는다. 문자열은 운영 파서에서 검증한다.
+            field.pop("minLength", None)
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": "AlertAnalysis", "strict": True, "schema": schema},
+    }
+
+
 def investigate(client: httpx.Client, settings: Settings, system_prompt: str, ask: str) -> HolmesResult:
     """POST /api/chat 1회. 스트리밍은 쓰지 않는다 (Bedrock ConverseStream 권한이 필요해지므로)."""
     api_key = settings.holmes_api_key.get_secret_value() if settings.holmes_api_key else ""
@@ -110,7 +164,11 @@ def investigate(client: httpx.Client, settings: Settings, system_prompt: str, as
         response = client.post(
             f"{settings.holmes_url.rstrip('/')}/api/chat",
             headers={"X-API-Key": api_key},
-            json={"ask": ask, "additional_system_prompt": system_prompt},
+            json={
+                "ask": ask,
+                "additional_system_prompt": system_prompt,
+                "response_format": _response_format(),
+            },
             # 연결은 빨리 실패하게 하고(Holmes가 꺼져 있으면 바로 1단계 방식으로), 답은 조사 시간만큼 기다린다
             timeout=httpx.Timeout(timeout, connect=5),
         )

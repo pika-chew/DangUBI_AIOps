@@ -69,7 +69,7 @@ def analyze_group(payload: WebhookPayload, alerts: list[Alert], now: float | Non
 
     # 백그라운드 작업의 예외는 아무도 받아 주지 않으므로, 예상 못 한 오류도 여기서 잡아 실패로 남긴다
     try:
-        outcome = _run_analysis(group_key, alerts)
+        outcome = _run_analysis(group_key, alerts, datetime.fromtimestamp(now, UTC))
     except Exception as exc:
         logger.exception("analysis crashed", extra={"fields": {"group_key": group_key}})
         outcome = AnalysisOutcome(group=None, error=f"내부 오류: {type(exc).__name__}")
@@ -179,13 +179,13 @@ def _notify(group_key: str, alerts: list[Alert], outcome: AnalysisOutcome) -> tu
     return result, text
 
 
-def _run_analysis(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
+def _run_analysis(group_key: str, alerts: list[Alert], analyzed_at: datetime) -> AnalysisOutcome:
     """분석 방식을 고른다. holmes 모드에서 Holmes가 실패하면 1단계 방식으로 한 번 더 분석한다."""
     if get_settings().analysis_mode != "holmes":
         return _analyze(group_key, alerts)
 
     try:
-        holmes_outcome = _investigate(group_key, alerts)
+        holmes_outcome = _investigate(group_key, alerts, analyzed_at)
     except Exception as exc:
         # Holmes 경로의 예상 못 한 오류도 전환 사유로 다룬다 (비상용 분석까지 막히지 않게)
         logger.exception("holmes crashed", extra={"fields": {"group_key": group_key}})
@@ -201,12 +201,15 @@ def _run_analysis(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
     return outcome
 
 
-def _investigate(group_key: str, alerts: list[Alert]) -> AnalysisOutcome:
+def _investigate(group_key: str, alerts: list[Alert], analyzed_at: datetime) -> AnalysisOutcome:
     """Holmes 조사 1회. 실패하면 error가 채워진 결과를 돌려준다 (호출한 쪽이 1단계 방식으로 전환)."""
     settings = get_settings()
 
     # Holmes→Bedrock 요청은 LiteLLM이 마스킹하지만, Holmes 자체 로그에 원문이 남지 않게 여기서도 가린다
-    ask = build_ask(alerts, settings.runbooks_dir, settings.context_max_alerts)
+    ask = build_ask(
+        alerts, settings.runbooks_dir, settings.context_max_alerts,
+        analyzed_at=analyzed_at, prometheus_url=settings.prometheus_url, loki_url=settings.loki_url,
+    )
     masked_ask, masked = get_masker().mask(ask)
 
     result = investigate(get_holmes_client(), settings, get_holmes_prompt(), masked_ask)

@@ -1,7 +1,7 @@
 # 런북 작성 프롬프트
 
 레포(`DangUBI_AIOps`)를 연 Claude Code에 아래 "프롬프트" 아래 내용을 그대로 붙여 넣고, "이번에 쓸 런북"의 알람 이름만 채운다.
-이 파일은 알람 이름이 아니라서 Holmes 질문 글에 들어가지 않는다.
+이 작성 안내는 docs 폴더에 있으며, Holmes는 runbooks 폴더에서 알람별 런북을 읽는다.
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### 배경
 - 흐름: Alertmanager → 에이전트 → HolmesGPT 0.49.0 → LiteLLM 마스킹 프록시 → Bedrock Claude Haiku 4.5 → Slack
-- 런북은 `runbooks/<alertname>.md`다. 알람이 오면 이 파일이 Holmes 질문 글에 들어가고, 없으면 `_default.md`가 들어간다 (`app/context/runbook.py`, 최대 8000자). `runbooks/README.md`와 이 파일은 알람 이름이 아니라서 들어가지 않는다.
+- 런북은 `runbooks/<alertname>.md`다. 알람이 오면 이 파일이 Holmes 질문 글에 들어가고, 없으면 `_default.md`가 들어간다 (`app/context/runbook.py`, 최대 8000자). `runbooks/README.md`와 `docs/writing-prompt.md`는 작성 안내용이다.
 - 런북의 목적은 Holmes가 **우리 환경에서만 아는 사실**을 모르고 틀리는 것을 막는 것이다. 일반 지식은 모델이 이미 안다.
 - 런북이 실제로 효과가 있는지는 평가 세트(`evals/`)로 잰다. 느낌으로 판단하지 않는다.
 

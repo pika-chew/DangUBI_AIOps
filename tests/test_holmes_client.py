@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import httpx
@@ -76,6 +77,20 @@ def test_ask_has_alert_fields_and_runbook(tmp_path):
     assert "# 런북: NodeMemoryHigh\n기본 런북 내용" in ask
 
 
+def test_ask_uses_replay_reference_past_live_window(tmp_path):
+    alert = make_alert()
+    analyzed_at = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+
+    live = build_ask([alert], tmp_path, max_alerts=3, analyzed_at=analyzed_at)
+    replay = build_ask([alert], tmp_path, max_alerts=3, analyzed_at=analyzed_at, replay=True)
+
+    assert "분석 기준 시각(UTC): 2026-12-10T10:00:00+00:00" in replay
+    assert "- 발생 시각(UTC): 2026-12-10T06:41:27+00:00" in replay
+    assert "- 조회 시작(UTC): 2026-12-10T00:41:27+00:00" in replay
+    assert "- 조회 종료(UTC): 2026-12-10T10:00:00+00:00" in replay
+    assert "- 조회 종료(UTC): 2026-12-10T07:11:27+00:00" in live
+
+
 def test_ask_limits_alerts_and_shares_runbook(tmp_path):
     (tmp_path / "_default.md").write_text("런북", encoding="utf-8")
     alerts = [make_alert(labels={"instance": f"os-cmp{i}"}) for i in range(5)]
@@ -138,9 +153,18 @@ def test_success_extracts_answer_tools_and_tokens(settings, client):
 
     request = route.calls.last.request
     assert request.headers["X-API-Key"] == "test-holmes-key"
-    body = request.read().decode()
-    assert '"ask":"' in body.replace(" ", "") and '"additional_system_prompt"' in body
-    assert '"stream"' not in body  # 스트리밍을 켜지 않는다
+    body = json.loads(request.read())
+    assert body["ask"] == "질문" and body["additional_system_prompt"] == "지시문"
+    assert "stream" not in body
+    response_format = body["response_format"]
+    assert response_format["type"] == "json_schema"
+    assert response_format["json_schema"]["strict"] is True
+    schema = response_format["json_schema"]["schema"]
+    assert set(schema["required"]) == {"cause", "confidence", "evidence", "commands", "missing"}
+    assert schema["properties"]["confidence"]["enum"] == ["높음", "보통", "낮음"]
+    assert schema["additionalProperties"] is False
+    assert schema["$defs"]["Command"]["additionalProperties"] is False
+    assert "minLength" not in json.dumps(schema)
 
 
 @respx.mock

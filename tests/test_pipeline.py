@@ -2,6 +2,7 @@ import json
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -435,7 +436,8 @@ def holmes(monkeypatch):
 def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedrock, caplog):
     caplog.set_level(logging.INFO)
 
-    outcome = run([make_alert("os-cmp1")])
+    analyzed_at = datetime(2026, 12, 10, 6, 45, tzinfo=UTC)
+    outcome = run([make_alert("os-cmp1")], now=analyzed_at.timestamp())
 
     assert outcome.error is None and outcome.method == "holmes"
     assert outcome.analysis.cause.startswith("VAULT_ADDR")
@@ -447,10 +449,294 @@ def test_holmes_answer_is_used_without_basic_analysis(holmes_mode, holmes, bedro
     call = holmes.calls[-1]
     assert call["system_prompt"].startswith("당신은 하이브리드 관측 환경의 알람을 조사하는")
     assert "# 알람 1: NodeMemoryHigh" in call["ask"] and "instance=os-cmp1" in call["ask"]
+    assert "분석 기준 시각(UTC): 2026-12-10T06:45:00+00:00" in call["ask"]
 
     called = fields_of(caplog, "holmes called")[-1]
     assert (called["tool_calls"], called["input_tokens"], called["error"]) == (5, 69986, None)
     assert fields_of(caplog, "analysis parsed")[-1]["method"] == "holmes"
+
+
+def test_holmes_gets_disk_drop_and_recovery_for_the_alert_mount(holmes_mode, holmes, bedrock):
+    event = datetime(2026, 12, 12, 12, 18, tzinfo=UTC)
+    now = event + timedelta(minutes=20)
+    labels = {"cluster": "openstack", "instance": "os-cmp1", "mountpoint": "/", "device": "/dev/vda2", "fstype": "ext4"}
+    alert = Alert(status="firing", labels={"alertname": "NodeDiskAlmostFull", **labels}, starts_at=event)
+    points = [(-2, 60), (-1, 60), (0, 57), (17, 57), (18, 71), (21, 98)]
+    metrics = {"node_filesystem_avail_bytes": points, "node_filesystem_size_bytes": [(m, 500) for m, _ in points]}
+    rows = [
+        {
+            "metric": {"__name__": name, **labels},
+            "values": [[(event + timedelta(minutes=minutes)).timestamp(), str(value * 10**9)] for minutes, value in values],
+        }
+        for name, values in metrics.items()
+    ]
+    with respx.mock:
+        route = respx.get(PROM_RANGE).respond(json={"status": "success", "data": {"result": rows}})
+        outcome = run([alert], now=now.timestamp())
+
+    assert outcome.method == "holmes" and outcome.error is None and bedrock.requests == []
+    assert route.call_count == 1
+    params = route.calls.last.request.url.params
+    assert float(params["end"]) == now.timestamp()
+    assert 'instance="os-cmp1",mountpoint="/",device="/dev/vda2"' in params["query"]
+    ask = holmes.calls[-1]["ask"]
+    assert "알람 1의 디스크 사전 조회" in ask
+    assert "12:17 UTC 60.00GB (12.00%) → 12-12 12:18 UTC 57.00GB (11.40%), -3.00GB (-0.60%p)" in ask
+    assert "하락 전 가용 바이트 수준에 처음 다시 도달한 관측 표본: 12-12 12:36 UTC 71.00GB" in ask
+    assert "98.00GB" not in ask
+
+
+@pytest.mark.parametrize("failure", ["network", "ambiguous"])
+def test_disk_prefetch_failure_still_calls_holmes(holmes_mode, holmes, bedrock, failure):
+    event = datetime(2026, 12, 12, 12, 18, tzinfo=UTC)
+    labels = {"instance": "os-cmp1", "mountpoint": "/"}
+    alert = Alert(status="firing", labels={"alertname": "NodeDiskAlmostFull", **labels}, starts_at=event)
+    with respx.mock:
+        route = respx.get(PROM_RANGE)
+        if failure == "network":
+            route.mock(side_effect=httpx.ConnectError("connection refused"))
+        else:
+            rows = [
+                {"metric": {"__name__": metric, "device": device, **labels}, "values": [[event.timestamp(), "10"]]}
+                for metric in ("node_filesystem_avail_bytes", "node_filesystem_size_bytes")
+                for device in ("/dev/vda2", "/dev/vdb2")
+            ]
+            route.respond(json={"status": "success", "data": {"result": rows}})
+        outcome = run([alert], now=event.timestamp())
+
+    assert outcome.method == "holmes" and outcome.error is None and bedrock.requests == []
+    assert "부족한 자료:" in holmes.calls[-1]["ask"]
+    assert "최대 감소:" not in holmes.calls[-1]["ask"]
+
+
+def test_holmes_gets_pod_scheduling_and_bound_volume_evidence(holmes_mode, holmes, bedrock):
+    event = datetime(2026, 12, 11, 9, 42, tzinfo=UTC)
+    now = event + timedelta(minutes=15)
+    labels = {"cluster": "k8s", "namespace": "dangubi-data", "pod": "db-1", "uid": "current"}
+    alert = Alert(status="firing", labels={**labels, "alertname": "KubePodNotReady"}, starts_at=event)
+
+    def series(name, labels, points):
+        return {
+            "metric": {"__name__": name, **labels},
+            "values": [[(event + timedelta(minutes=minute)).timestamp(), str(value)] for minute, value in points],
+        }
+
+    node = {"node": "k8s-worker-4"}
+    pod_rows = [
+        series("kube_pod_status_phase", {"uid": "current", "phase": "Pending"}, [(0, 1), (1, 1), (15, 1)]),
+        series("kube_pod_status_phase", {"uid": "current", "phase": "Running"}, [(16, 1)]),
+        series("kube_pod_info", {"uid": "previous", **node}, [(-1, 1)]),
+    ]
+    node_rows = [
+        series("kube_node_status_condition", {**node, "status": "true"}, [(0, 1)]),
+        series("kube_node_spec_unschedulable", node, [(-3, 0), (-2, 1), (-1, 1), (0, 1)]),
+    ]
+    volume_rows = [
+        series("kube_persistentvolumeclaim_info", {
+            "persistentvolumeclaim": "db-1-wal", "volumename": "postgresql-wal-local-worker-4",
+            "storageclass": "local-postgresql-wal",
+        }, [(0, 1)]),
+    ]
+
+    def respond(request):
+        params = request.url.params
+        assert float(params["end"]) == now.timestamp()
+        query = params["query"]
+        if "kube_pod_status_phase" in query:
+            assert 'cluster="k8s",namespace="dangubi-data",pod="db-1"' in query
+            rows = pod_rows
+        elif "kube_node_spec_unschedulable" in query:
+            assert 'node="k8s-worker-4"' in query
+            rows = node_rows
+        else:
+            assert 'uid="current"' in query and 'phase="Bound"' in query
+            rows = volume_rows
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    with respx.mock:
+        route = respx.get(PROM_RANGE).mock(side_effect=respond)
+        outcome = run([alert], now=now.timestamp())
+
+    assert outcome.method == "holmes" and outcome.error is None and bedrock.requests == []
+    assert route.call_count == 3
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "09:42 UTC" in ask and "09:57 UTC Pending" in ask and "09:58 UTC" not in ask
+    assert "09:41 UTC k8s-worker-4 (동일 이름의 이전 UID)" in ask
+    assert "Ready=true, unschedulable=1" in ask and "09:40 UTC" in ask
+    assert "db-1-wal → postgresql-wal-local-worker-4" in ask
+    assert "당시 PV nodeAffinity 원문" in ask
+
+
+@pytest.mark.parametrize("kind", ["crash", "readiness", "deployment"])
+def test_holmes_receives_scoped_workload_evidence(holmes_mode, holmes, bedrock, kind):
+    event = datetime(2026, 12, 12, 0, 0, tzinfo=UTC)
+    cutoff = event + timedelta(minutes=2)
+    namespace = {"cluster": "k8s", "namespace": "dangubi"}
+    pod = {**namespace, "pod": "target", "uid": "current"}
+    peer = {"namespace": "monitoring", "pod": "alloy-1", "uid": "peer"}
+    container = {**pod, "container": "app"}
+
+    def series(metric, labels, *points):
+        return {
+            "metric": {"__name__": metric, **labels},
+            "values": [[(event + timedelta(minutes=minute)).timestamp(), str(value)] for minute, value in points],
+        }
+
+    def prom_reply(request):
+        params = request.url.params
+        query = params["query"]
+        assert float(params["end"]) == cutoff.timestamp()
+        assert 'cluster="k8s"' in query
+        if kind == "crash":
+            assert '__name__=~' in query and 'uid="current"' in query and 'container="app"' in query
+            rows = [
+                series("kube_pod_container_status_waiting_reason", {**container, "reason": "CrashLoopBackOff"}, (0, 1)),
+                series("kube_pod_container_status_restarts_total", container, (-1, 2), (0, 3), (3, 99)),
+                series("kube_pod_container_status_last_terminated_reason", {**container, "reason": "Error"}, (0, 1)),
+                series("kube_pod_container_status_last_terminated_timestamp", container, (0, event.timestamp())),
+            ]
+        elif kind == "readiness" and "kube_node_status_condition" in query:
+            assert 'node="worker-4"' in query and 'namespace="dangubi"' not in query
+            rows = [
+                series("kube_node_status_condition", {"node": "worker-4", "status": "unknown"}, (0, 1)),
+                series("kube_pod_status_ready", peer, (-1, 1), (0, 0)),
+            ]
+        elif kind == "readiness":
+            assert 'uid="current"' in query and 'phase="Running"' in query
+            rows = [
+                series("kube_pod_status_ready", pod, (-1, 1), (0, 0)),
+                series("kube_pod_info", {**pod, "node": "worker-4"}, (0, 1)),
+            ]
+        else:
+            assert 'kube_deployment_spec_replicas|kube_deployment_status_replicas_available' in query
+            assert 'owner_name="collector"' in query and 'owner_is_controller="true"' in query
+            rows = [
+                series("kube_deployment_spec_replicas", {"deployment": "collector"}, (-1, 2), (0, 2)),
+                series("kube_deployment_status_replicas_available", {"deployment": "collector"}, (-1, 2), (0, 0)),
+                series("kube_pod_owner", {"pod": "collector-abc"}, (0, 1)),
+            ]
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    def loki_reply(request):
+        assert int(request.url.params["end"]) == int(cutoff.timestamp()) * 10**9
+        if kind == "crash":
+            assert 'pod="target"' in request.url.params["query"] and 'container="app"' in request.url.params["query"]
+            stream = {"pod": "target", "container": "app"}
+            line = f"load config: VAULT_ADDR: required. {SECRET_LOG_LINE}"
+        else:
+            assert 'pod="collector-abc"' in request.url.params["query"]
+            stream = {"pod": "collector-abc"}
+            line = f"write Swift object: PUT http://internal/{'x' * 350}, but got 503 instead"
+        values = [[str(int(event.timestamp()) * 10**9), line],
+                  [str(int((cutoff + timedelta(minutes=1)).timestamp()) * 10**9), "future error"]]
+        return httpx.Response(200, json={"data": {"result": [{"stream": stream, "values": values}]}})
+
+    names = {"crash": "KubePodCrashLooping", "readiness": "KubePodRunningNotReady",
+             "deployment": "KubeDeploymentReplicasMismatch"}
+    labels = {"crash": container, "readiness": pod, "deployment": {**namespace, "deployment": "collector"}}
+    alert = Alert(status="firing", labels={**labels[kind], "alertname": names[kind]}, starts_at=event)
+    with respx.mock:
+        prom = respx.get(PROM_RANGE).mock(side_effect=prom_reply)
+        loki = respx.get(LOKI_RANGE).mock(side_effect=loki_reply)
+        outcome = run([alert], now=cutoff.timestamp())
+
+    assert outcome.method == "holmes" and bedrock.requests == []
+    assert prom.call_count == (2 if kind == "readiness" else 1)
+    assert loki.call_count == (0 if kind == "readiness" else 1)
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "워크로드 사전 조회" in ask and "future error" not in ask
+    if kind == "crash":
+        assert "VAULT_ADDR: required" in ask and "3회" in ask and "99회" not in ask
+        assert "마지막 종료 사유 표본: Error" in ask and "종료 시각" in ask
+        assert "hunter2" not in ask and "010-1234-5678" not in ask
+    elif kind == "readiness":
+        assert "worker-4의 Ready 조건: Unknown" in ask and "monitoring/alloy-1" in ask
+    else:
+        assert "목표 2개, 가용 0개" in ask and "write Swift object: HTTP 503" in ask and "http://internal" not in ask
+
+
+def test_holmes_gets_failed_job_steps_and_next_cronjob_result(holmes_mode, holmes):
+    event = datetime(2026, 12, 15, 18, 59, tzinfo=UTC)
+    cutoff = event + timedelta(minutes=10)
+    labels = {"alertname": "KubeJobFailed", "cluster": "k8s", "namespace": "app", "job_name": "daily-1"}
+    alert = Alert(status="firing", labels=labels, starts_at=event)
+
+    def series(metric, labels, min_delta, value=1):
+        return {
+            "metric": {"__name__": metric, **labels},
+            "values": [[(event + timedelta(minutes=min_delta)).timestamp(), str(value)]],
+        }
+
+    def prometheus(request):
+        query = request.url.params["query"]
+        assert float(request.url.params["end"]) == cutoff.timestamp()
+        if 'owner_kind="Job"' in query:
+            assert 'owner_name="daily-1"' in query and 'job_name="daily-1"' in query
+            rows = [
+                series("kube_job_failed", {"condition": "true"}, 0),
+                series("kube_job_status_failed", {"reason": "BackoffLimitExceeded"}, 0),
+                series("kube_job_owner", {"owner_kind": "CronJob", "owner_name": "daily"}, 0),
+                series("kube_pod_owner", {"pod": "daily-1-abc"}, -1),
+            ]
+        else:
+            assert 'owner_kind="CronJob"' in query and 'owner_name="daily"' in query
+            next_start = (event + timedelta(minutes=2)).timestamp()
+            rows = [
+                series("kube_job_status_start_time", {"job_name": "daily-2"}, 2, next_start),
+                series("kube_job_complete", {"job_name": "daily-2", "condition": "true"}, 4),
+                series("kube_job_failed", {"job_name": "daily-2", "condition": "true"}, 11),
+            ]
+        return httpx.Response(200, json={"status": "success", "data": {"result": rows}})
+
+    def loki(request):
+        assert 'pod="daily-1-abc"' in request.url.params["query"]
+        message = "DailyResultDecider: 실패한 Step이 있어 Job을 FAILED로 끝냄: [reconcileStep, dailyRequeueWaitStep]"
+        return httpx.Response(200, json={"data": {"result": [{
+            "stream": {"pod": "daily-1-abc"},
+            "values": [[str(int(event.timestamp()) * 10**9), message]],
+        }]}})
+
+    with respx.mock:
+        respx.get(PROM_RANGE).mock(side_effect=prometheus)
+        respx.get(LOKI_RANGE).mock(side_effect=loki)
+        outcome = run([alert], now=cutoff.timestamp())
+
+    assert outcome.method == "holmes"
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "BackoffLimitExceeded" in ask and "reconcileStep, dailyRequeueWaitStep" in ask
+    assert "daily-2, 12-15 19:01 UTC 시작, Complete" in ask
+
+
+def test_holmes_gets_memory_threshold_episode_and_oom_delta(holmes_mode, holmes):
+    event = datetime(2026, 11, 30, 5, 47, tzinfo=UTC)
+    cutoff = event + timedelta(minutes=4)
+    labels = {"alertname": "NodeMemoryHigh", "cluster": "openstack", "instance": "os-ctl1"}
+    expr = "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100 < 10"
+    alert = Alert(
+        status="firing", labels=labels, starts_at=event,
+        generator_url="http://prometheus/graph?" + urlencode({"g0.expr": expr}),
+    )
+    identity = {"cluster": "openstack", "instance": "os-ctl1"}
+    data = {
+        "node_memory_MemAvailable_bytes": [9.9, 9.11, 9.4, 10.69, 10.82, 1],
+        "node_memory_MemTotal_bytes": [100] * 6,
+        "node_vmstat_oom_kill": [3, 3, 4, 4, 4, 10],
+    }
+    rows = [
+        {"metric": {"__name__": name, **identity},
+         "values": [[(event + timedelta(minutes=i)).timestamp(), str(value)] for i, value in enumerate(values)]}
+        for name, values in data.items()
+    ]
+    with respx.mock:
+        route = respx.get(PROM_RANGE).respond(json={"status": "success", "data": {"result": rows}})
+        outcome = run([alert], now=cutoff.timestamp())
+
+    assert outcome.method == "holmes" and route.call_count == 1
+    assert float(route.calls.last.request.url.params["end"]) == cutoff.timestamp()
+    ask = holmes.calls[-1]["ask"].split("# 런북", 1)[0]
+    assert "최저 표본: 11-30 05:48 UTC 9.11%" in ask
+    assert "회복 첫 표본: 11-30 05:50 UTC 10.69%" in ask
+    assert "OOM kill 카운터 증가: 1회" in ask and "1.00%" not in ask
 
 
 def test_holmes_write_command_is_filtered(holmes_mode, holmes, bedrock, caplog):
