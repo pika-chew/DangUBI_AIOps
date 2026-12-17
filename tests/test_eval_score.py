@@ -584,3 +584,58 @@ def test_lookahead(queries, passed, detail):
 def test_lookahead_skipped_without_record():
     check = score(make_case(), answer()).checks["lookahead"]
     assert check.passed is None and check.detail == "조회 기록 없음"
+
+
+# ---------- 시각 고정 프록시를 켠 실행 ----------
+
+FUTURE_QUERY = SimpleNamespace(tool="grafana_loki_query", status="success", start="2026-12-12T16:55:00Z", end="2026-12-12T23:30:00Z")
+
+
+def test_clamped_run_keeps_lookahead_as_reference():
+    scored = score(make_case(), answer(), tool_queries=[FUTURE_QUERY], clamped=True)
+    assert scored.checks["lookahead"].passed is False  # 습관은 그대로 보인다
+    assert scored.passed  # 미래 자료가 가지 않았으니 전 항목 통과에는 넣지 않는다
+
+
+def test_unclamped_run_still_fails_on_lookahead():
+    assert not score(make_case(), answer(), tool_queries=[FUTURE_QUERY]).passed
+
+
+def test_report_shows_clamp_column_and_reference_label():
+    from app.holmes_client import HolmesResult
+    from evals.clamp_proxy import Clamp
+    from evals.run import render_report
+
+    case = make_case()
+    holmes = HolmesResult(text=answer(), tool_calls=2, latency_ms=12000)
+    clamps = [Clamp("/api/v1/query", "time", "", "1797050000.000")]
+    scored = score(case, holmes.text, tool_queries=[FUTURE_QUERY], clamped=True)
+    report = render_report("clamp", [{"case": case, "attempt": 1, "holmes": holmes, "score": scored, "clamps": clamps}])
+
+    assert "| 미래 조회(참고) | 도구 | 고정 | 초 |" in report
+    assert "| sample | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 2 | 1 | 12 |  |" in report
+    assert "전 항목 통과: 1/1회" in report
+    assert "시각 고정 프록시: 켬" in report
+    assert "- 시각 고정: /api/v1/query time: (없음) → 1797050000.000" in report
+
+
+def test_rescore_keeps_clamp_record(tmp_path, monkeypatch):
+    from evals import run
+
+    monkeypatch.setattr(run, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(run, "load_cases", lambda paths: [make_case()])
+    raw = tmp_path / "raw" / "2026-12-17-1700-clamp.json"
+    raw.parent.mkdir()
+    clamp = {"path": "/api/v1/query", "param": "time", "before": "", "after": "1797050000.000"}
+    saved = {
+        "case": "sample", "attempt": 1, "text": answer(), "error": None, "tool_names": ["grafana_loki_query"], "tool_calls": 1,
+        "tool_errors": 0, "input_tokens": 1, "cached_tokens": 0, "output_tokens": 1, "latency_ms": 1000,
+        "tool_queries": [vars(FUTURE_QUERY)], "clamps": [clamp], "checks": {},
+    }  # fmt: skip
+    raw.write_text(json.dumps([saved]), encoding="utf-8")
+
+    assert run.rescore(raw) == 0
+
+    report = (tmp_path / "2026-12-17-1700-clamp.md").read_text(encoding="utf-8")
+    assert "전 항목 통과: 1/1회" in report
+    assert json.loads(raw.read_text(encoding="utf-8"))[0]["clamps"] == [clamp]

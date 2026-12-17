@@ -12,7 +12,9 @@ LLM으로 채점하지 않는다: 돈이 들고 판정이 흔들린다. 자동�
 - confidence: 확신도가 상한 이하인가
 - commands: 걸러진(상태를 바꾸는) 명령어가 없나
 - lookahead: 도구 조회가 분석 시각 이후(미래)를 보지 않았나. 재현 평가에서 미래 자료를 보면
-  운영에서는 얻을 수 없는 근거로 점수가 좋아진다. 조회 인자 기록이 없는 옛 결과는 보지 않음
+  운영에서는 얻을 수 없는 근거로 점수가 좋아진다. 조회 인자 기록이 없는 옛 결과는 보지 않음.
+  시각 고정 프록시(evals/clamp_proxy.py)를 켠 실행은 미래 자료가 오지 않으므로 참고 항목이 되고
+  "전 항목 통과"에 넣지 않는다 (운영은 알람 직후에 분석하므로 이 습관이 문제가 되지 않는다)
 """
 
 import re
@@ -87,18 +89,27 @@ class CaseScore:
     cause: str = ""  # 사람이 원인 판정을 하도록 남긴다
     confidence: str = ""
     error: str | None = None  # 형식 오류나 Holmes 실패 사유
+    reference: frozenset[str] = frozenset()  # 표에는 보이지만 "전 항목 통과"에 넣지 않는 항목
 
     @property
     def passed(self) -> bool:
-        return all(check.passed is not False for check in self.checks.values())
+        return all(check.passed is not False for name, check in self.checks.items() if name not in self.reference)
 
 
-def score(case: Case, text: str | None, error: str | None = None, tool_queries: list[ToolQuery] | None = None) -> CaseScore:
+def score(
+    case: Case,
+    text: str | None,
+    error: str | None = None,
+    tool_queries: list[ToolQuery] | None = None,
+    *,
+    clamped: bool = False,
+) -> CaseScore:
     """Holmes 최종 답변을 채점한다. 파싱할 수 없으면 형식만 실패로 기록한다.
 
     tool_queries가 None이면(조회 인자를 남기지 않던 옛 결과) 미래 조회는 보지 않는다.
+    clamped면(시각 고정 프록시를 켠 실행) 미래 조회는 참고 항목이다.
     """
-    result = CaseScore(case_id=case.id)
+    result = CaseScore(case_id=case.id, reference=frozenset({"lookahead"}) if clamped else frozenset())
     parsed = parse_analysis(text) if text is not None else None
     if parsed is None or parsed.analysis is None:
         result.error = (parsed.error if parsed else error) or "답 없음"
