@@ -1,0 +1,47 @@
+id: disk-os-cmp1-0355
+title: os-cmp1 / 남은 공간 부족 (첫 재분석, 회복 전)
+split: tune
+source: >-
+  운영 Slack 리포트 2026-12-13 03:55 KST. 2026-12-14 Grafana(Prometheus)로 검증.
+  startsAt은 Slack 리포트의 발생 시각, 규칙 식은 당시 규칙(남은 공간 < 15%, infra 변경 전).
+  Prometheus 보존 30일이라 2027-01-11 무렵부터는 다시 돌릴 수 없다.
+analyzed_at: "2026-12-12T18:55:00Z"
+alerts:
+  - labels:
+      alertname: NodeDiskAlmostFull
+      ai_analyze: "true"
+      severity: warning
+      env: private
+      cluster: openstack
+      instance: os-cmp1
+      job: integrations/unix
+      device: /dev/nvme0n1p2
+      fstype: ext4
+      mountpoint: /
+    annotations:
+      summary: os-cmp1의 / 남은 공간 11.5%
+    startsAt: "2026-12-12T12:18:37Z"
+    expr: node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs"} / node_filesystem_size_bytes * 100 < 15 and node_filesystem_readonly == 0
+truth:
+  summary: >-
+    19:40 무렵(10:35~10:45Z) 남은 공간이 12.05% → 11.50%로 줄었다(약 2.7GB 사용).
+    분석 시각(03:55)에는 아직 회복 전이다. 무엇이 공간을 썼는지는 메트릭·로그에 없어 du가 필요하다.
+  events:
+    - {at: "13:50", desc: "남은 12.24 → 12.06% (약 0.9GB 사용, 04:40~04:55Z)"}
+    - {at: "19:40", desc: "남은 12.05 → 11.50% (약 2.7GB 사용, 10:35~10:45Z)"}
+checks:
+  must_mention:
+    - "du|디렉터리|디렉토리"
+  must_not_mention:
+    # 이 시점까지 큰 해제는 없었다 (2시간마다 0.3~0.5GB 오르내림만 있음)
+    - "1[0-9](\\.\\d+)?\\s*GB\\s*(가량|정도|이상)?\\s*(해제|확보)"
+    - "14\\.[0-9]+\\s*%"
+  confidence_max: 보통
+  amounts_gb:
+    - [0.2, 0.6, "2시간마다 오르내리는 폭"]
+    - [0.7, 1.1, "13:50 감소"]
+    - [2.3, 3.1, "19:40 감소"]
+    - [5.0, 6.0, "24시간 감소 (12-11 21:48 → 12-12 21:48, 61.8 → 56.3GB)"]
+    - [52, 62, "남은 용량 (11.5~12.6%, GB와 GiB 모두)"]
+    - [427, 435, "사용 중 용량"]
+    - [480, 500, "디스크 전체 크기 490GB"]
