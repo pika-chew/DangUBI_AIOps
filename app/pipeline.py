@@ -30,6 +30,7 @@ from app.holmes_client import HolmesResult, build_ask, get_holmes_client, get_ho
 from app.masking import get_masker
 from app.models import Alert, WebhookPayload
 from app.prompt import build_user_message
+from app.chart import fetch_chart
 from app.slack import SlackResult, build_message, get_slack_client, post_message, update_message, with_repeat_footer
 
 logger = logging.getLogger(__name__)
@@ -151,20 +152,31 @@ def _update_repeat(channel: str, ts: str, text: str, count: int, last_seen: floa
 
 
 def _notify(group_key: str, alerts: list[Alert], outcome: AnalysisOutcome) -> tuple[SlackResult, str]:
-    """메시지를 올리고 (결과, 올린 글)을 돌려준다. 글은 반복 표시를 붙일 때 다시 쓴다."""
+    """메시지를 올리고 (결과, 올린 메시지 JSON)을 돌려준다. 저장한 JSON은 반복 표시를 붙일 때 다시 쓴다."""
     text = ""
     try:
         settings = get_settings()
-        text = build_message(
+        now = datetime.now(UTC)
+        chart = None
+        try:
+            chart = fetch_chart(get_holmes_client(), settings.prometheus_url, alerts[0], now)
+        except Exception:
+            # 차트는 덤이다. 실패해도 메시지는 차트 없이 나간다
+            logger.exception("chart crashed", extra={"fields": {"group_key": group_key}})
+        message = build_message(
             alerts,
             outcome.analysis,
             outcome.error,
             outcome.bedrock,
             holmes=outcome.holmes,
             fallback_reason=outcome.fallback_reason,
+            chart=chart,
+            grafana_url=settings.grafana_external_url,
+            analyzed_at=now,
         )
+        text = message.dumps()
         result = post_message(
-            get_slack_client(), settings.slack_bot_token.get_secret_value(), settings.slack_channel_id, text
+            get_slack_client(), settings.slack_bot_token.get_secret_value(), settings.slack_channel_id, message
         )
     except Exception as exc:
         logger.exception("slack notify crashed", extra={"fields": {"group_key": group_key}})

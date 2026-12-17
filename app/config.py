@@ -36,6 +36,8 @@ class Settings(BaseSettings):
 
     # ===== Slack =====
     slack_channel_id: str
+    # 운영자 브라우저가 여는 Grafana 주소. 비어 있으면 Explore 링크 버튼을 만들지 않고 쿼리를 코드로 보여 준다
+    grafana_external_url: str = ""
 
     # ===== 조회 대상 =====
     # 같은 Compose 네트워크 안에서는 서비스 이름으로 접근한다

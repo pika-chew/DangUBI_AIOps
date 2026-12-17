@@ -70,12 +70,24 @@ def slack_posts(monkeypatch):
     """Slack 전송 대신 보낸 글을 기록한다 (모든 테스트에 자동 적용)."""
     posts = []
 
-    def fake_post(client, token, channel, text):
-        posts.append({"token": token, "channel": channel, "text": text})
+    def fake_post(client, token, channel, message):
+        # text: 저장·비교하기 쉬운 JSON 문자열 (블록 안의 글이 모두 들어 있다)
+        posts.append({"token": token, "channel": channel, "text": message.dumps(), "payload": message.payload()})
         return SlackResult(ok=True, ts="1765245000.000100")
 
     monkeypatch.setattr(pipeline, "post_message", fake_post)
     return posts
+
+
+@pytest.fixture(autouse=True)
+def no_chart(monkeypatch):
+    """메시지 차트용 Prometheus 조회는 기본으로 끈다 (조회 횟수를 세는 테스트에 끼어들지 않게)."""
+    monkeypatch.setattr(pipeline, "fetch_chart", lambda *args, **kwargs: None)
+
+
+def footer_of(payload: dict) -> str:
+    """마지막 context(참고용)의 마지막 글: 분석 메타 또는 반복 표시."""
+    return payload["blocks"][-1]["elements"][-1]["text"]
 
 
 @pytest.fixture
@@ -240,7 +252,7 @@ def test_success_is_posted_to_slack(required_env, mock_sources, bedrock, slack_p
     assert len(slack_posts) == 1
     post = slack_posts[0]
     assert (post["token"], post["channel"]) == ("xoxb-test-token", "C0TEST")
-    assert "*[AI 분석] NodeMemoryHigh · os-cmp1*" in post["text"]
+    assert post["payload"]["blocks"][0]["text"]["text"].endswith("NodeMemoryHigh · os-cmp1")
     assert "os-cmp1 메모리 부족 가능성" in post["text"]
     assert "systemctl restart" not in post["text"]  # 걸러진 명령어는 Slack에도 안 나간다
     # 마스킹 전 원문이 Slack에도 나가지 않는다
@@ -254,7 +266,8 @@ def test_failure_is_also_posted_to_slack(required_env, mock_sources, monkeypatch
 
     run([make_alert("os-cmp1")])
 
-    assert "*AI 분석 실패* (ReadTimeoutError" in slack_posts[0]["text"]
+    assert "*AI 분석 실패* · 시간 초과" in slack_posts[0]["text"]
+    assert "ReadTimeoutError" in slack_posts[0]["text"]  # 원문은 참고용에 남는다
 
 
 def test_crash_is_also_posted_to_slack(required_env, monkeypatch, slack_posts):
@@ -262,7 +275,7 @@ def test_crash_is_also_posted_to_slack(required_env, monkeypatch, slack_posts):
 
     run([make_alert("os-cmp1")])
 
-    assert "*AI 분석 실패* (내부 오류: ZeroDivisionError)" in slack_posts[0]["text"]
+    assert "*AI 분석 실패* · 내부 오류: ZeroDivisionError" in slack_posts[0]["text"]
 
 
 def test_slack_failure_is_logged(required_env, mock_sources, bedrock, monkeypatch, caplog):
@@ -293,8 +306,8 @@ def test_unexpected_error_is_logged_not_raised(required_env, monkeypatch, caplog
 def slack_updates(monkeypatch):
     updates = []
 
-    def fake_update(client, token, channel, ts, text):
-        updates.append({"channel": channel, "ts": ts, "text": text})
+    def fake_update(client, token, channel, ts, payload):
+        updates.append({"channel": channel, "ts": ts, "payload": payload})
         return SlackResult(ok=True, ts=ts)
 
     monkeypatch.setattr(pipeline, "update_message", fake_update)
@@ -312,8 +325,10 @@ def test_repeat_in_window_updates_message_without_bedrock(
     assert outcome.repeat_count == 2 and outcome.analysis is None
     update = slack_updates[0]
     assert (update["channel"], update["ts"]) == ("C0TEST", "1765245000.000100")
-    # 처음 글은 그대로 두고 끝에 반복 표시만 붙는다 (T0+5분 = 10:55 KST)
-    assert update["text"] == slack_posts[0]["text"] + "\n_🔁 반복 2회 · 마지막 10:55 KST_"
+    # 처음 메시지는 그대로 두고 끝에 반복 표시만 붙는다 (T0+5분 = 10:55 KST)
+    original = slack_posts[0]["payload"]
+    assert update["payload"]["blocks"][:-1] == original["blocks"]
+    assert footer_of(update["payload"]).startswith("🔁 반복 2회 · 마지막 12/09 10:55")
 
 
 def test_after_window_analyzes_again(required_env, mock_sources, bedrock, slack_posts, slack_updates):
@@ -362,7 +377,7 @@ def test_repeat_during_first_analysis_is_shown_when_posted(
     assert repeats[0].repeat_count == 2 and repeats[0].slack is None  # 횟수만 셌다
     assert len(bedrock.requests) == 1 and len(slack_posts) == 1
     assert outcome.repeat_count == 2
-    assert slack_updates[0]["text"].endswith("_🔁 반복 2회 · 마지막 10:50 KST_")
+    assert footer_of(slack_updates[0]["payload"]).startswith("🔁 반복 2회 · 마지막 12/09 10:50")
 
 
 def test_dedup_store_error_still_analyzes(required_env, mock_sources, bedrock, monkeypatch, slack_posts, caplog):
@@ -850,7 +865,7 @@ def test_both_paths_failing_still_posts_to_slack(holmes_mode, mock_sources, monk
 def test_slack_footer_shows_holmes_investigation(holmes_mode, holmes, bedrock, slack_posts):
     run([make_alert("os-cmp1")])
 
-    assert slack_posts[0]["text"].endswith("_Holmes 조사 · 도구 5회 · 입력 69,986 / 출력 2,130 토큰_")
+    assert footer_of(slack_posts[0]["payload"]) == "Holmes 조사 · 도구 5회 · 입력 69,986 / 출력 2,130 토큰"
 
 
 def test_slack_footer_shows_fallback(holmes_mode, mock_sources, bedrock, monkeypatch, slack_posts):
@@ -858,13 +873,13 @@ def test_slack_footer_shows_fallback(holmes_mode, mock_sources, bedrock, monkeyp
 
     run([make_alert("os-cmp1")])
 
-    assert slack_posts[0]["text"].endswith(
-        "_Holmes 실패(시간 초과 (180초)) → 기본 분석 · global.amazon.nova-2-lite-v1:0 · 입력 900 / 출력 120 토큰_"
+    assert footer_of(slack_posts[0]["payload"]) == (
+        "Holmes 실패(시간 초과 (180초)) → 기본 분석 · global.amazon.nova-2-lite-v1:0 · 입력 900 / 출력 120 토큰"
     )
 
 
 def test_slack_footer_in_basic_mode_is_unchanged(required_env, mock_sources, bedrock, slack_posts):
     run([make_alert("os-cmp1")])
 
-    assert slack_posts[0]["text"].endswith("_global.amazon.nova-2-lite-v1:0 · 입력 900 / 출력 120 토큰_")
+    assert footer_of(slack_posts[0]["payload"]) == "global.amazon.nova-2-lite-v1:0 · 입력 900 / 출력 120 토큰"
     assert "Holmes" not in slack_posts[0]["text"]
