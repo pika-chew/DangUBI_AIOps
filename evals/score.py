@@ -5,7 +5,7 @@ LLM으로 채점하지 않는다: 돈이 들고 판정이 흔들린다. 자동�
 
 항목 (None = 이 사례에서는 보지 않음):
 - format: 운영과 같은 검사(parse_analysis)를 통과하나
-- times: 원인·근거에 나온 HH:MM이 실제 사건·알람·조사 범위·분석 시각 근처(±허용 분)인가. UTC 표기는 KST로 바꿔 본다
+- times: 사건 시각은 답지와 비교하고, 명시된 조회 범위는 재현 평가의 조회 한도와 비교한다
 - amounts: 원인·근거에 나온 용량(GB·MB·TB)이 정답 범위 안인가
 - mention: 꼭 나와야 할 말이 모두 나왔나
 - forbidden: 나오면 안 되는 말(실제로 틀렸던 표현)이 없나
@@ -15,7 +15,7 @@ LLM으로 채점하지 않는다: 돈이 들고 판정이 흔들린다. 자동�
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from app.analysis import Analysis, parse_analysis
 from evals.case import Case
@@ -29,15 +29,25 @@ _HH_MM = r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])"
 TIME_IN_TEXT = re.compile(
     rf"(?P<start>{_HH_MM})(?:\s*[~\-–]\s*(?P<end>{_HH_MM}))?(?:\s*\(?\s*(?P<tz>UTC|KST|Z)(?![A-Za-z]))?"
 )
+# 사건 주장과 섞이지 않도록 조회 범위만 적은 근거를 별도로 채점한다.
+_QUERY_CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d"
+_QUERY_DATETIME = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?"
+_QUERY_POINT = rf"(?:{_QUERY_DATETIME}|{_QUERY_CLOCK})(?:\s+(?:UTC|KST))?"
+QUERY_TIME_LINE = re.compile(
+    rf"\s*(?:[-*]\s*)?조회\s*(?:범위|구간|기간|시작|종료)\s*"
+    rf"(?:\((?P<tz>UTC|KST)\))?\s*[:：]\s*(?P<start>{_QUERY_POINT})"
+    rf"(?:\s*[~–-]\s*(?P<end>{_QUERY_POINT}))?\s*\.?\s*"
+)
+QUERY_TIME_INLINE = re.compile(
+    rf"조회\s*(?:범위|구간|기간)(?:\s*(?:시작|종료))?\s*\(\s*(?P<start>{_QUERY_POINT})"
+    rf"(?:\s*[~–-]\s*(?P<end>{_QUERY_POINT}))?\s*\)"
+)
 # 2.7GB, 14 GiB, 2,700MB, 1.2 TB. 뒤에 영문이 붙으면(GBps 등) 제외. 한글 조사(가, 를)는 붙어도 된다.
 # 초당 속도(2 MB/s)는 용량이 아니므로 뺀다
 AMOUNT_IN_TEXT = re.compile(
     r"(?<![\d.,])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|G|MB|MiB)(?![A-Za-z])(?!\s*/\s*(?:s|초))"
 )
 UNIT_TO_GB = {"TB": 1000, "TiB": 1024, "GB": 1, "GiB": 1, "G": 1, "MB": 0.001, "MiB": 0.001}
-# 조사 범위 (지시문: 알람 발생 6시간 전 ~ 발생 후 30분). 범위의 시작·끝 시각을 쓰는 것은 틀린 게 아니다
-WINDOW_BEFORE = timedelta(hours=6)
-WINDOW_AFTER = timedelta(minutes=30)
 UTC_TO_KST_MIN = 9 * 60
 
 
@@ -61,17 +71,13 @@ class CaseScore:
 
 
 def score(case: Case, text: str | None, error: str | None = None) -> CaseScore:
-    """Holmes 답 원문(text)을 채점한다. 답이 없으면(error) 모든 항목 실패."""
+    """Holmes 최종 답변을 채점한다. 파싱할 수 없으면 형식만 실패로 기록한다."""
     result = CaseScore(case_id=case.id)
-    if text is None:
-        result.error = error or "답 없음"
-        result.checks = {name: Check(False, result.error) for name in CHECK_NAMES}
-        return result
-
-    parsed = parse_analysis(text)
-    if parsed.analysis is None:
-        result.error = parsed.error
-        result.checks = {name: Check(False, parsed.error or "") for name in CHECK_NAMES}
+    parsed = parse_analysis(text) if text is not None else None
+    if parsed is None or parsed.analysis is None:
+        result.error = (parsed.error if parsed else error) or "답 없음"
+        result.checks = {name: Check(None) for name in CHECK_NAMES}
+        result.checks["format"] = Check(False, result.error)
         return result
 
     analysis = parsed.analysis
@@ -93,15 +99,13 @@ def score(case: Case, text: str | None, error: str | None = None) -> CaseScore:
 
 
 def allowed_times(case: Case) -> list[str]:
-    """답에 써도 되는 시각 (KST HH:MM): 실제 사건, 알람 발생, 조사 범위 시작·끝, 분석 시각, 추가 지정."""
-    times = [event.at for event in case.truth.events]
-    for alert in case.alerts:
-        times.append(_kst(alert.starts_at))
-        times.append(_kst(alert.starts_at - WINDOW_BEFORE))
-        times.append(_kst(alert.starts_at + WINDOW_AFTER))
-    times.append(_kst(case.analyzed_at))
-    times.extend(case.checks.extra_times)
-    return times
+    """사건 주장에 쓸 수 있는 시각을 KST HH:MM으로 돌려준다."""
+    return [
+        *(event.at for event in case.truth.events),
+        *(_kst(alert.starts_at) for alert in case.alerts),
+        _kst(case.analyzed_at),
+        *case.checks.extra_times,
+    ]
 
 
 def find_times(text: str) -> list[tuple[int, str]]:
@@ -123,15 +127,57 @@ def find_times(text: str) -> list[tuple[int, str]]:
 
 
 def check_times(case: Case, text: str) -> Check:
-    found = find_times(text)
-    if not found:
+    events = []
+    query_times = []
+    for line in text.splitlines():
+        query = QUERY_TIME_LINE.fullmatch(line)
+        matches = [query] if query else QUERY_TIME_INLINE.finditer(line)
+        if not query:
+            events.extend(find_times(QUERY_TIME_INLINE.sub("", line)))
+        for match in matches:
+            end = match.group("end")
+            end_zone = end.split()[-1] if end else None
+            default_zone = match.groupdict().get("tz") or (end_zone if end_zone in {"UTC", "KST"} else None)
+            for value in (match.group("start"), end):
+                if value:
+                    query_times.append((value, default_zone))
+    if not events and not query_times:
         return Check(None, "시각 없음")
+
     allowed = [_minutes(value) for value in allowed_times(case)]
     tolerance = case.checks.time_tolerance_min
-    wrong = [label for minutes, label in found if not any(_gap(minutes, ok) <= tolerance for ok in allowed)]
+    wrong = [label for minutes, label in events if not any(_gap(minutes, ok) <= tolerance for ok in allowed)]
+    end = case.analyzed_at_utc
+    windows = [(min(alert.starts_at, end) - timedelta(hours=6), end) for alert in case.alerts]
+    outside = [value for value, zone in query_times if not any(
+        _query_time_in_window(value, zone, start, end) for start, end in windows
+    )]
+
+    details = []
     if wrong:
-        return Check(False, "근거 없는 시각: " + ", ".join(dict.fromkeys(wrong)))
-    return Check(True)
+        details.append("근거 없는 사건 시각: " + ", ".join(dict.fromkeys(wrong)))
+    if outside:
+        details.append("조회 범위 밖 시각: " + ", ".join(dict.fromkeys(outside)))
+    return Check(not details, " / ".join(details))
+
+
+def _query_time_in_window(value: str, default_zone: str | None, start: datetime, end: datetime) -> bool:
+    parts = value.split()
+    zone = UTC if (parts[-1] if len(parts) > 1 else default_zone) == "UTC" else KST
+    clock = parts[0]
+    if "T" in clock:
+        try:
+            point = datetime.fromisoformat(clock)
+        except ValueError:
+            return False
+        if point.tzinfo is None:
+            point = point.replace(tzinfo=zone)
+        return start <= point <= end
+
+    # 날짜가 없는 HH:MM은 조회 범위 안에 해당 분이 한 번이라도 있어야 한다.
+    first = start.astimezone(zone).replace(second=0, microsecond=0)
+    offset = (_minutes(clock) - first.hour * 60 - first.minute) % (24 * 60)
+    return first + timedelta(minutes=offset) <= end
 
 
 def check_amounts(case: Case, text: str) -> Check:

@@ -1,0 +1,40 @@
+id: job-daily-pipeline-failed-steps
+title: daily-pipeline 배치 단계 실패 및 Job 재시도 한도 초과
+split: tune
+source: >-
+  운영 Prometheus의 ALERTS_FOR_STATE, kube_job_failed, kube_job_status_failed와
+  Loki의 daily-pipeline-29955960-sllhp 로그를 2026-12-16에 확인했다.
+  analyzed_at은 평가용 재현 시각으로 발화 5분 뒤다. Prometheus 보존 기간은 30일이다.
+analyzed_at: "2026-12-15T19:04:18Z"
+alerts:
+  - labels:
+      alertname: KubeJobFailed
+      ai_analyze: "true"
+      severity: warning
+      type: event
+      env: private
+      cluster: k8s
+      instance: kube-state-metrics.monitoring.svc:8080
+      job: kube-state-metrics
+      namespace: dangubi
+      job_name: daily-pipeline-29955960
+      condition: "true"
+    annotations:
+      summary: dangubi/daily-pipeline-29955960 Job 실패
+    startsAt: "2026-12-15T18:59:18Z"
+    expr: kube_job_failed{condition="true"} == 1
+truth:
+  summary: >-
+    03:59 KST 무렵 daily-pipeline의 최종 배치 로그에서 reconcileStep과
+    dailyRequeueWaitStep의 실패를 보고했다. 뒤 단계들은 끝까지 실행됐고
+    최종 Job 결과는 FAILED였다. Kubernetes에서 BackoffLimitExceeded를 관측했다.
+    분석 시각까지 같은 CronJob의 다음 실행 결과는 관측되지 않았다.
+  events:
+    - {at: "03:00", desc: daily-pipeline Job 시작}
+    - {at: "03:59", desc: 실패한 단계 두 개를 보고하고 배치가 FAILED로 종료}
+    - {at: "03:59", desc: Kubernetes Job Failed 조건 발화}
+checks:
+  must_mention:
+    - reconcileStep
+    - dailyRequeueWaitStep
+    - BackoffLimitExceeded

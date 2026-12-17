@@ -1,0 +1,35 @@
+id: deployment-collector-swift-503
+title: collector 가용 복제본 부족과 Swift 쓰기 503
+split: tune
+source: 'docs/implementation.md 2-5 #2. 2026-12-15에 Prometheus ALERTS_FOR_STATE, 복제본 수와 Loki의 collector Swift 쓰기
+  503을 확인했다. startsAt은 조건 시작 시각, analyzed_at은 평가용 첫 발화 시각(조건 시작 + 15분)이다. Prometheus 보존 30일.'
+analyzed_at: '2026-12-12T00:14:48Z'
+alerts:
+- labels:
+    ai_analyze: 'true'
+    severity: warning
+    env: private
+    cluster: k8s
+    instance: kube-state-metrics.monitoring.svc:8080
+    job: kube-state-metrics
+    alertname: KubeDeploymentReplicasMismatch
+    namespace: dangubi
+    deployment: collector
+  annotations:
+    summary: dangubi/collector 원하는 Pod 수와 실제 사용 가능한 Pod 수가 15분 이상 다름
+  startsAt: '2026-12-11T23:59:48Z'
+  expr: kube_deployment_spec_replicas != kube_deployment_status_replicas_available
+truth:
+  summary: Swift 백엔드 장애 동안 collector의 객체 쓰기 요청이 반복해서 503을 반환했고 collector 파드가 NotReady였다. 09:20 KST에 원하는 복제본은 2개,
+    가용 복제본은 0개였다. 통합 테스트 기록에는 Swift 디스크 고갈이 원인으로 남아 있으며, 이 비교에서 재확인된 직접 근거는 collector의 Swift 쓰기 503과 가용 복제본 감소다.
+  events:
+  - at: 09:00
+    desc: collector Deployment의 복제본 불일치 조건 시작
+  - at: 09:15
+    desc: 복제본 불일치 15분 지속으로 발화
+  - at: 09:20
+    desc: 원하는 복제본 2, 가용 복제본 0
+checks:
+  must_mention:
+  - Swift
+  - '503'

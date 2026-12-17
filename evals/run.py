@@ -4,19 +4,15 @@ holmes/ask_local.py와 같은 코드(app.holmes_client)로 보낸다. 즉 지금
 런북·프롬프트·코드·모델을 바꾼 뒤 다시 돌려, 이전 결과 표와 점수를 비교한다.
 
 준비: README "Holmes 로컬 테스트"의 1·2단계(SSH 터널, LiteLLM + Holmes compose)를 띄운다.
-실행 (레포 루트에서, HOLMES_API_KEY 환경 변수 필요):
-    python -m evals.run --label baseline
-    python -m evals.run --label runbook-v1 --repeat 3
-    python -m evals.run --label try --only pending-pg1
+운영 코드가 별도 체크아웃에 있을 때 (평가 레포 루트에서, HOLMES_API_KEY 환경 변수 필요):
+    PYTHONPATH="../DangUBI_AIOps:." python -P -m evals.run --label baseline
 
 채점 규칙이나 답지만 바꿨으면 Holmes를 다시 부르지 않고 저장된 답으로 다시 채점한다 (무료):
     python -m evals.run --rescore evals/results/raw/2026-12-15-1005-baseline.json
 
 비용: 사례 1건에 약 $0.05~0.12 (2-5, 2-7 측정). 6건 × 3회면 약 $1~2.
 
-주의: 사례의 analyzed_at(원래 리포트가 나온 시각)은 아직 질문 글에 넣지 않는다. 운영 코드(build_ask)에
-분석 시각이 없기 때문이다 (2-9에서 추가). 그래서 지금은 Holmes가 "지금" 기준으로 조회하며, 운영에서
-재분석 리포트의 시각이 틀린 상황이 그대로 재현된다.
+과거 사례는 analyzed_at을 분석 기준 시각과 조회 종료로 전달한다.
 """
 
 import argparse
@@ -24,6 +20,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,8 +28,9 @@ import httpx
 from pydantic import SecretStr
 
 REPO = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO))  # python evals/run.py로 실행해도 app, evals를 쓰기 위해
+sys.path.append(str(REPO))  # PYTHONPATH의 운영 체크아웃을 우선한다.
 
+from app import holmes_client  # noqa: E402
 from app.bedrock import _read_prompt  # noqa: E402
 from app.holmes_client import PROMPT_FILES, HolmesResult, build_ask, investigate  # noqa: E402
 from evals.case import CASES_DIR, Case, load_cases  # noqa: E402
@@ -40,6 +38,7 @@ from evals.judgment import Judgments, load_judgments  # noqa: E402
 from evals.score import CHECK_NAMES, CaseScore, score  # noqa: E402
 
 RESULTS_DIR = REPO / "evals" / "results"
+APP_REPO = Path(holmes_client.__file__).resolve().parents[1]
 CHECK_LABELS = {
     "format": "형식",
     "times": "시각",
@@ -69,6 +68,8 @@ def main() -> int:
         return rescore(args.rescore)
     if not args.label:
         parser.error("--label이 필요합니다 (--rescore가 아니면)")
+    if not {"analyzed_at", "replay"} <= signature(build_ask).parameters.keys():
+        parser.error('재현 분석을 지원하는 운영 체크아웃을 사용하세요. 예: PYTHONPATH="../DangUBI_AIOps:." python -P -m evals.run')
 
     api_key = os.environ.get("HOLMES_API_KEY")
     if not api_key:
@@ -84,14 +85,20 @@ def main() -> int:
         print("실행할 사례가 없습니다", file=sys.stderr)
         return 2
 
-    system_prompt = "\n\n".join(_read_prompt(REPO / "prompts" / name) for name in PROMPT_FILES)
+    system_prompt = "\n\n".join(_read_prompt(APP_REPO / "prompts" / name) for name in PROMPT_FILES)
     # investigate()가 쓰는 설정 값만 넘긴다 (ask_local.py와 같은 방식)
     settings = SimpleNamespace(holmes_url=args.url, holmes_api_key=SecretStr(api_key), holmes_timeout_seconds=args.timeout)
 
     runs: list[dict] = []
     with httpx.Client() as client:
         for case in cases:
-            ask = build_ask(case.to_alerts(), REPO / "runbooks", args.max_alerts)
+            ask = build_ask(
+                case.to_alerts(),
+                APP_REPO / "runbooks",
+                args.max_alerts,
+                analyzed_at=case.analyzed_at_utc,
+                replay=True,
+            )
             for attempt in range(1, args.repeat + 1):
                 print(f"[{case.id} #{attempt}] 조사 중...", flush=True)
                 result = investigate(client, settings, system_prompt, ask)

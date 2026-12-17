@@ -1,0 +1,38 @@
+id: running-not-ready-worker-2-unknown
+title: k8s-worker-2 Ready=Unknown과 같은 노드 DaemonSet 파드의 NotReady
+split: tune
+source: 'docs/implementation.md 2-5 #5의 노드 Ready=Unknown 유형. 2026-12-15에 12월 9일 calico 파드의 발화, 같은 노드의 동시 영향 및 대상
+  노드 상태를 Prometheus로 확인해 사례를 재구성했다. startsAt은 조건 시작 시각, analyzed_at은 평가용 첫 발화 시각(조건 시작 + 15분)이다. Prometheus 보존 30일.'
+analyzed_at: '2026-12-09T10:47:48Z'
+alerts:
+- labels:
+    ai_analyze: 'true'
+    severity: warning
+    env: private
+    cluster: k8s
+    instance: kube-state-metrics.monitoring.svc:8080
+    job: kube-state-metrics
+    alertname: KubePodRunningNotReady
+    namespace: calico-system
+    pod: calico-node-nnwws
+    condition: 'true'
+    uid: 910a4081-4026-453c-aa9c-2c9fd1ba51d5
+  annotations:
+    summary: calico-system/calico-node-nnwws가 15분 이상 Running이지만 Ready 아님
+    log_query: '{namespace="calico-system", pod="calico-node-nnwws"}'
+  startsAt: '2026-12-09T10:32:48Z'
+  expr: (kube_pod_status_ready{condition="true"} == 0) and on (namespace, pod) (kube_pod_status_phase{phase="Running"}
+    == 1)
+truth:
+  summary: k8s-worker-2의 Ready 상태가 Unknown으로 바뀌고, 그 노드의 calico-node-nnwws와 CSI node driver, kube-proxy, MetalLB
+    speaker, Alloy 파드가 같은 구간에 Ready를 잃었다. 원인은 조사 대상 파드 하나에 국한되지 않았다. 워커 노드의 상태가 Unknown으로 전환된 하위 원인은 확인되지 않았다.
+  events:
+  - at: '19:33'
+    desc: k8s-worker-2의 Ready=Unknown 관측 및 파드 NotReady 조건 시작
+  - at: '19:48'
+    desc: 같은 노드의 여러 파드에서 KubePodRunningNotReady 발화
+checks:
+  must_mention:
+  - k8s-worker-2
+  - Unknown
+  - 다른 파드|여러 파드|같은 노드|동시|DaemonSet|kube-proxy|MetalLB|Alloy

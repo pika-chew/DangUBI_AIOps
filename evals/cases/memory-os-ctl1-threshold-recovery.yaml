@@ -1,0 +1,36 @@
+id: memory-os-ctl1-threshold-recovery
+title: os-ctl1 가용 메모리 10% 미만 및 회복
+split: tune
+source: >-
+  운영 Prometheus의 ALERTS_FOR_STATE, node_memory_MemAvailable_bytes와
+  node_memory_MemTotal_bytes, node_vmstat_oom_kill을 2026-12-16에 1분 간격으로 확인했다.
+  analyzed_at은 회복 뒤 상태를 포함하는 평가용 재현 시각이다. Prometheus 보존 기간은 30일이다.
+analyzed_at: "2026-11-30T06:30:07Z"
+alerts:
+  - labels:
+      alertname: NodeMemoryHigh
+      severity: warning
+      env: private
+      cluster: openstack
+      instance: os-ctl1
+      job: integrations/unix
+    annotations:
+      summary: os-ctl1 가용 메모리 10% 미만
+    startsAt: "2026-11-30T05:47:07Z"
+    expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100 < 10
+truth:
+  summary: >-
+    os-ctl1의 가용 메모리가 14:47~15:15 KST의 연속 표본에서 10% 미만이었다.
+    최저는 14:58 KST의 약 9.11%였고, 15:16 KST 표본에서 약 10.69%로 회복했다.
+    그 구간의 호스트 OOM kill 카운터는 증가하지 않았다. 원인 프로세스는 관측 자료로 확인되지 않았다.
+  events:
+    - {at: "14:47", desc: 해당 저하 구간 시작}
+    - {at: "14:57", desc: 10분 지속 조건으로 firing}
+    - {at: "14:58", desc: 가용 메모리 약 9.11% 최저 표본}
+    - {at: "15:16", desc: 10% 이상 회복 첫 표본}
+checks:
+  must_mention:
+    - '9[.,]1[0-9]?\s*%'
+    - 회복|복구|10% 이상
+    - OOM
+  confidence_max: 보통
