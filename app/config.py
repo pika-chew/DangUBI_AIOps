@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
     prompts_dir: Path = BASE_DIR / "prompts"
     runbooks_dir: Path = BASE_DIR / "runbooks"
+    facts_dir: Path = BASE_DIR / "facts"
     config_dir: Path = BASE_DIR / "config"
 
     log_level: str = "INFO"

@@ -209,6 +209,7 @@ def _investigate(group_key: str, alerts: list[Alert], analyzed_at: datetime) -> 
     ask = build_ask(
         alerts, settings.runbooks_dir, settings.context_max_alerts,
         analyzed_at=analyzed_at, prometheus_url=settings.prometheus_url, loki_url=settings.loki_url,
+        facts_dir=settings.facts_dir,
     )
     masked_ask, masked = get_masker().mask(ask)
 

@@ -7,7 +7,7 @@ import respx
 
 from app.bedrock import SystemPromptError
 from app.config import get_settings
-from app.holmes_client import alert_expr, build_ask, get_holmes_prompt, investigate
+from app.holmes_client import HolmesResult, ToolQuery, _fill_tool_calls, alert_expr, build_ask, get_holmes_prompt, investigate
 from app.models import Alert
 
 CHAT_URL = "http://holmes.test:5050/api/chat"
@@ -109,6 +109,56 @@ def test_ask_cuts_long_annotation_and_reports_missing_runbook(tmp_path):
 
     assert "가" * 500 in ask and "가" * 501 not in ask
     assert "(런북 없음:" in ask
+
+
+def test_ask_adds_matching_fact_card_once_before_runbook(tmp_path):
+    runbooks = tmp_path / "runbooks"
+    runbooks.mkdir()
+    (runbooks / "_default.md").write_text("런북", encoding="utf-8")
+    facts = tmp_path / "facts" / "DangUBI_Collector"
+    facts.mkdir(parents=True)
+    (facts / "collector.md").write_text(
+        "---\nmatch: [{namespace: dangubi, pod: \"collector-*\"}]\n---\n- readyz는 Swift 실패 시 503\n", encoding="utf-8"
+    )
+    alerts = [
+        make_alert("KubePodRunningNotReady", labels={"namespace": "dangubi", "pod": f"collector-{i}"}) for i in range(2)
+    ]
+
+    ask = build_ask(alerts, runbooks, max_alerts=3)  # facts_dir 없이: runbooks 옆의 facts/
+
+    assert ask.count("# 대상 환경 사실") == 1
+    assert ask.count("## DangUBI_Collector/collector.md\n- readyz는 Swift 실패 시 503") == 1
+    assert ask.index("# 대상 환경 사실") < ask.index("# 런북:")
+
+
+def test_ask_without_matching_card_has_no_fact_section(tmp_path):
+    facts = tmp_path / "facts"
+    facts.mkdir()
+    (facts / "c.md").write_text("---\nmatch: [{pod: \"collector-*\"}]\n---\n- 사실\n", encoding="utf-8")
+
+    ask = build_ask([make_alert(labels={"pod": "sync-1"})], tmp_path, max_alerts=3, facts_dir=facts)
+
+    assert "# 대상 환경 사실" not in ask
+
+
+def test_tool_queries_keep_time_params():
+    result = HolmesResult(text=None)
+    _fill_tool_calls(
+        result,
+        [
+            {"tool_name": "TodoWrite", "result": {"status": "success", "params": {}}},
+            {"tool_name": "grafana_loki_query", "result": {"status": "success", "params": {"query": "{a=\"b\"}", "start": "2026-12-11T23:45:00Z", "end": "2026-12-12T00:30:00Z"}}},
+            {"tool_name": "execute_prometheus_instant_query", "result": {"status": "error", "params": {"query": "up"}}},
+            {"tool_name": "execute_prometheus_range_query", "result": {"status": "success"}},  # params 없음
+        ],
+    )
+
+    assert result.tool_queries == [
+        ToolQuery("grafana_loki_query", "success", "2026-12-11T23:45:00Z", "2026-12-12T00:30:00Z"),
+        ToolQuery("execute_prometheus_instant_query", "error"),
+        ToolQuery("execute_prometheus_range_query", "success"),
+    ]
+    assert result.tool_errors == 1 and result.tool_calls == 3
 
 
 def test_alert_expr_without_generator_url():

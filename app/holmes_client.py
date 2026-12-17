@@ -4,7 +4,7 @@
 주고받으며 Prometheus·Loki를 조회한다. 에이전트는 그 중간 과정에 끼지 않는다.
 
 - additional_system_prompt: 조사 지시문(holmes_investigation.md) + 인프라 환경 설명(environment.md)
-- ask: 알람 내용(이름, 라벨, 설명, 발생 시각, 규칙 식) + 런북 + 대상 알람의 사전 조회 자료
+- ask: 알람 내용(이름, 라벨, 설명, 발생 시각, 규칙 식) + 대상 알람의 사전 조회 자료 + 대상 환경 사실 카드 + 런북
 
 실패해도 예외를 던지지 않고 error에 사유를 담아 돌려준다. pipeline은 이 사유로 1단계 방식으로 전환한다.
 """
@@ -23,6 +23,7 @@ from app.analysis import Analysis
 from app.bedrock import _read_prompt
 from app.config import Settings, get_settings
 from app.context.disk import DISK_ALERT, disk_evidence
+from app.context.facts import load_cards, select_cards
 from app.context.memory import MEMORY_ALERT, memory_evidence
 from app.context.pod_scheduling import POD_NOT_READY_ALERT, pod_scheduling_evidence
 from app.context.runbook import load_runbook
@@ -40,11 +41,21 @@ NON_DATA_TOOLS = {"TodoWrite"}
 
 
 @dataclass
+class ToolQuery:
+    tool: str
+    status: str  # success, no_data, error ...
+    start: str | None = None  # 도구에 넘긴 그대로 (RFC3339 또는 상대 초). 없으면 None
+    end: str | None = None
+
+
+@dataclass
 class HolmesResult:
     text: str | None  # Holmes가 쓴 최종 답 (실패면 None)
     tool_calls: int = 0  # 데이터 조회 도구 호출 수 (TodoWrite 제외)
     tool_names: list[str] = field(default_factory=list)  # 호출 순서대로, TodoWrite 포함
     tool_errors: int = 0  # 실패한 도구 호출 수 (연결 오류, 쿼리 오류 등)
+    # 데이터 조회 도구의 조회 시각 (평가에서 분석 시각 이후를 조회했는지 채점하려고 남긴다)
+    tool_queries: list[ToolQuery] = field(default_factory=list)
     input_tokens: int = 0  # 조사 전체(모델 호출 여러 번)의 합
     output_tokens: int = 0
     cached_tokens: int = 0
@@ -74,8 +85,12 @@ def build_ask(
     replay: bool = False,
     prometheus_url: str | None = None,
     loki_url: str | None = None,
+    facts_dir: Path | None = None,
 ) -> str:
-    """시간 범위와 런북을 담고, 지원하는 알람의 근거를 사전 조회한다."""
+    """시간 범위와 런북을 담고, 지원하는 알람의 근거를 사전 조회한다.
+
+    facts_dir를 주지 않으면 runbooks_dir 옆의 facts/를 쓴다 (평가 실행도 같은 카드를 읽게).
+    """
     reference_time = (analyzed_at or datetime.now(UTC)).astimezone(UTC)
     shown = alerts[:max_alerts]
     parts = [f"분석 기준 시각(UTC): {reference_time.isoformat()}"]
@@ -101,6 +116,11 @@ def build_ask(
         if alert.name not in runbooks:
             runbook = load_runbook(runbooks_dir, alert.name)
             runbooks[alert.name] = runbook.content or f"(런북 없음: {runbook.error})"
+
+    # 대상 환경 사실 카드: 알람 이름이 아니라 대상 라벨로 고른다. 같은 카드는 한 번만 넣는다
+    cards = select_cards(load_cards(facts_dir or runbooks_dir.parent / "facts"), [a.labels for a in shown])
+    if cards:
+        parts.append("# 대상 환경 사실\n" + "\n\n".join(f"## {card.name}\n{card.body}" for card in cards))
 
     for name, content in runbooks.items():
         parts.append(f"# 런북: {name}\n{content}")
@@ -212,9 +232,13 @@ def _fill_tool_calls(result: HolmesResult, calls) -> None:
         result.tool_names.append(name)
         if name not in NON_DATA_TOOLS:
             result.tool_calls += 1
-        tool_result = call.get("result")
-        if isinstance(tool_result, dict) and tool_result.get("status") == "error":
+        tool_result = call.get("result") if isinstance(call.get("result"), dict) else {}
+        status = str(tool_result.get("status") or "unknown")
+        if status == "error":
             result.tool_errors += 1
+        if name not in NON_DATA_TOOLS:
+            params = tool_result.get("params") if isinstance(tool_result.get("params"), dict) else {}
+            result.tool_queries.append(ToolQuery(name, status, _param(params, "start"), _param(params, "end")))
 
 
 def _fill_tokens(result: HolmesResult, metadata) -> None:
@@ -234,6 +258,11 @@ def _detail(response: httpx.Response) -> str:
     except ValueError:
         return response.text
     return str(body.get("detail", body)) if isinstance(body, dict) else str(body)
+
+
+def _param(params: dict, key: str) -> str | None:
+    value = params.get(key)
+    return None if value is None or str(value).strip() == "" else str(value).strip()
 
 
 def _int(value) -> int:
