@@ -7,13 +7,17 @@
 | --- | --- | --- | --- |
 | k8s | Kubernetes 클러스터 (k8s-control-*, k8s-worker-*) | OpenStack 위의 VM | kubectl |
 | openstack | OpenStack 물리 노드 (os-ctl*: 컨트롤, os-cmp*: 컴퓨트) | Kolla-Ansible. OpenStack 서비스가 Docker 컨테이너로 실행됨 | systemctl, journalctl, docker ps/logs, openstack CLI |
-| observability-vm | 모니터링 VM | Docker Compose: prometheus, alertmanager, loki, grafana, openstack-exporter | docker ps/logs, systemctl, journalctl |
+| observability-vm, observability-2 | 모니터링 VM 2대 (observability-vm은 cmp1, observability-2는 cmp2). active-standby: Alloy가 두 대에 같이 보내 메트릭·로그가 양쪽에 있고, Alertmanager는 두 대가 클러스터, Grafana VIP 10.20.0.142는 keepalived가 한쪽에만 붙임 | Docker Compose: prometheus, alertmanager, loki, grafana, openstack-exporter(VIP를 가진 쪽에서만 실행) | docker ps/logs, systemctl, journalctl |
 | jenkins-vm | CI 서버 | Docker Compose: jenkins | docker ps/logs, systemctl, journalctl |
-| vault-vm | 시크릿 저장소 | HashiCorp Vault (systemd: vault.service, 백업 vault-backup.service) | systemctl, journalctl |
+| vault-vm, vault-2, vault-3 | 시크릿 저장소. Raft 3노드(active 1 + standby 2), VIP 172.16.20.33은 keepalived가 active에만 붙임 | HashiCorp Vault (systemd: vault.service, keepalived.service, 백업 vault-backup.service는 vault-vm만) | systemctl, journalctl, vault status, vault operator raft list-peers |
+| dangubi-vault | Vault 자체 메트릭으로 온 알람 (위 3노드 중 하나) | 노드 이름은 instance 라벨에 있음 | 위 vault 노드와 같음 |
 
 공통 라벨 env="private"는 온프렘 전체를 뜻합니다. 대상 이름은 instance 또는 node 라벨에 있습니다.
 
-알람 규칙은 observability-vm의 prometheus 컨테이너 안(/etc/prometheus/rules/*.yml)에 있습니다.
+Vault는 3노드라 1대가 sealed·다운이어도 나머지 2대로 서비스가 유지됩니다(노드 알람은 warning, active 노드가 없을 때만 critical).
+sealed 노드는 사람이 그 노드에서 unseal key로 `vault operator unseal`을 해야 돌아옵니다. unseal key를 요구하거나 자동 unseal, `vault operator init`을 제안하지 마십시오.
+
+알람 규칙은 두 모니터링 VM(observability-vm, observability-2)의 prometheus 컨테이너 안(/etc/prometheus/rules/*.yml)에 같은 내용으로 있습니다.
 규칙을 확인하라고 할 때는 파일 경로나 promtool 대신 "Prometheus 웹 화면의 Alerts·Rules 메뉴" 또는 PromQL 쿼리를 제안하십시오.
 
 ## 알람 값 읽는 법
